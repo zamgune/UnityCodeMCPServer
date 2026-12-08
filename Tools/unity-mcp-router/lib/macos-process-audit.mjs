@@ -18,8 +18,13 @@ export function parseProcessTable(text) {
   return processes;
 }
 
+// The project flag as an argument of its own: at the start of a word, never
+// in the middle of another argument's value such as `/tmp/-projectPath=/x`.
+const PROJECT_FLAG_SOURCE = String.raw`(?<=^|\s)(?:--project-path|-projectpath)(?:\s+|=)`;
+const PROJECT_FLAG_MAX_OCCURRENCES = 8;
+
 function projectArgumentValue(command) {
-  const match = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+  const match = command.match(new RegExp(`${PROJECT_FLAG_SOURCE}(?:"([^"]+)"|'([^']+)'|(\\S+))`, 'i'));
   if (!match) return null;
   return match[1] ?? match[2] ?? match[3];
 }
@@ -27,6 +32,20 @@ function projectArgumentValue(command) {
 // How many places the path could end at are examined before giving up. A real
 // Unity launch has a few dozen words after the flag at most.
 const PROJECT_PATH_MAX_CUTS = 256;
+
+// The flag text can also turn up inside another argument's value when that
+// value contains whitespace, and `ps` cannot show which occurrence is the real
+// argument. Every occurrence is read, and they have to agree.
+function projectArgument(command, configuredPaths = []) {
+  const readings = new Set();
+  let occurrences = 0;
+  for (const flag of command.matchAll(new RegExp(PROJECT_FLAG_SOURCE, 'gi'))) {
+    occurrences += 1;
+    if (occurrences > PROJECT_FLAG_MAX_OCCURRENCES) return null;
+    readings.add(readProjectPath(command.slice(flag.index + flag[0].length), configuredPaths));
+  }
+  return readings.size === 1 ? [...readings][0] : null;
+}
 
 // `ps` joins the arguments with single spaces and drops their quoting, so the
 // argument boundaries are gone: a path that contains whitespace arrives as
@@ -39,10 +58,8 @@ const PROJECT_PATH_MAX_CUTS = 256;
 // are examined, nothing here can tell which one is meant and the path is
 // unknown. So an open Editor whose argument resolves to a configured project
 // is read as that project or as unknown, never as another configured project.
-function projectArgument(command, configuredPaths = []) {
-  const flag = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
-  if (!flag) return null;
-  const rest = flag[1];
+// `rest` is the text that follows one occurrence of the flag.
+function readProjectPath(rest, configuredPaths) {
   const first = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
   if (!first) return null;
   const raw = first[1] ?? first[2] ?? first[3];

@@ -326,7 +326,9 @@ test('an open configured project is read as itself or as unknown, never as anoth
     (name) => `/Work//${name}`,
   ];
   // What Unity appends after the project path starts with a flag, or is nothing.
-  const tails = ['', ' -useHub -hubIPC', ' -logFile /tmp/editor.log -useHub', ' -Beta', ' -executeMethod Build.Run -quit'];
+  const decoy = ' -logFile /tmp/x -projectPath /Work/Game B -useHub';
+  const tails = ['', ' -useHub -hubIPC', ' -logFile /tmp/editor.log -useHub', ' -Beta', ' -executeMethod Build.Run -quit',
+    ' -logFile /tmp/-projectPath=/Work/Game -useHub', decoy];
   let checked = 0;
   for (let mask = 1; mask < 2 ** names.length; mask += 1) {
     const configuredNames = names.filter((_, index) => mask & (2 ** index));
@@ -342,14 +344,34 @@ test('an open configured project is read as itself or as unknown, never as anoth
           assert.equal(editors.length, 1, context);
           const expected = `/Work/${name}`;
           assert(editors[0].projectPath === expected || editors[0].projectPath === null, context);
-          // Ordinary names (no " -", no outer whitespace) are never ambiguous.
-          if (plainNames) assert.equal(editors[0].projectPath, expected, context);
+          // Ordinary names (no " -", no outer whitespace) are never ambiguous,
+          // unless another argument spells a whole project flag of its own.
+          if (plainNames && tail !== decoy) assert.equal(editors[0].projectPath, expected, context);
           checked += 1;
         }
       }
     }
   }
   assert(checked > 500);
+});
+
+test('project flag text inside another argument does not decide the project', () => {
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity';
+  const read = (args) => auditProcessTable(parseProcessTable(`100 1 ${unity} ${args}`),
+    { configuredProjectPaths: ['/Work/A', '/Work/B'], maxConcurrentEditors: 2 }).editors;
+
+  // In the middle of a word it is not an argument at all.
+  assert.deepEqual(read('-logFile /tmp/-projectPath=/Work/B -projectPath /Work/A -useHub'),
+    [{ pid: 100, projectPath: '/Work/A' }]);
+  // A value with whitespace can spell a whole flag. `ps` cannot show which
+  // occurrence is real, so readings that disagree mean unknown.
+  assert.deepEqual(read('-logFile /tmp/x -projectPath /Work/B -projectPath /Work/A -useHub'),
+    [{ pid: 100, projectPath: null }]);
+  assert.deepEqual(read('-projectPath /Work/A -logFile /tmp/x -projectPath /Work/B'),
+    [{ pid: 100, projectPath: null }]);
+  // Occurrences that agree are fine.
+  assert.deepEqual(read('-projectPath /Work/A -projectPath=/Work/A/ -useHub'),
+    [{ pid: 100, projectPath: '/Work/A' }]);
 });
 
 test('a batchmode run started by an Editor owns its own compiler', () => {
