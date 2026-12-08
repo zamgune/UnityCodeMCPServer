@@ -95,6 +95,56 @@ test('rejects a same-path replacement whose physical project identity changed', 
   assert.equal(result.likelyCause, 'PROJECT_PATH_REPLACED_OR_REMOUNTED');
 });
 
+test('accepts the same directory after its volume is remounted under a new device number', async (t) => {
+  const actual = unityProject(t, 'Remounted Volume');
+  const stat = statSync(actual.path);
+  // The config was prepared while the volume had another st_dev. Only the
+  // device number differs; the directory inode is the one on disk.
+  const project = projectDescriptor(actual.path, actual.name, {
+    dev: String(BigInt(stat.dev) + 4n),
+    ino: String(stat.ino),
+  });
+  const logged = [];
+  const logger = {
+    child() { return this; },
+    info(message, extra) { logged.push({ message, extra }); },
+    debug() {}, warn() {}, error() {},
+  };
+
+  const auditor = new ProjectAccessAuditor({ projects: [project], logger });
+  t.after(() => auditor.close());
+  const result = await auditor.audit(project, { force: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'PROJECT_ACCESS_OK');
+  assert.equal(result.projectKey, project.key);
+  assert.deepEqual(result.expectedIdentity, project.identity);
+  assert.deepEqual(result.observedIdentity, { dev: String(stat.dev), ino: String(stat.ino) });
+  assert.deepEqual(result.details.deviceRenumbered, {
+    expectedDev: project.identity.dev,
+    observedDev: String(stat.dev),
+  });
+
+  await auditor.audit(project, { force: true });
+  assert.equal(logged.length, 1, 'the renumbering is logged once per observed device');
+  assert.equal(logged[0].extra.projectPath, project.path);
+});
+
+test('a different inode is still a mismatch even when the device number also changed', async (t) => {
+  const actual = unityProject(t, 'Other Volume');
+  const stat = statSync(actual.path);
+  const project = projectDescriptor(actual.path, actual.name, {
+    dev: String(BigInt(stat.dev) + 4n),
+    ino: String(BigInt(stat.ino) + 1n),
+  });
+
+  const auditor = new ProjectAccessAuditor({ projects: [project] });
+  t.after(() => auditor.close());
+  const result = await auditor.audit(project, { force: true });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'PROJECT_IDENTITY_MISMATCH');
+  assert.equal(result.likelyCause, 'PROJECT_PATH_REPLACED_OR_REMOUNTED');
+});
+
 test('classifies missing, denied, and unavailable project access distinctly', async (t) => {
   const missing = path.join(mkdtempSync('/tmp/upaccess-missing-'), 'absent');
   t.after(() => rmSync(path.dirname(missing), { recursive: true, force: true }));

@@ -134,11 +134,106 @@ test('fails closed on non-canonical or unknown Editor project paths even with tw
     finding.kind === 'unconfigured_editor' && finding.pid === 111 && finding.severity === 'error'));
 
   const unknown = auditProcessTable(parseProcessTable(`
-  112 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -batchmode
+  112 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -useHub
   `), { configuredProjectPaths: ['/CanonicalProject'], maxConcurrentEditors: 2 });
   assert.equal(unknown.ok, false);
   assert(unknown.findings.some((finding) =>
     finding.kind === 'editor_project_unknown' && finding.pid === 112 && finding.severity === 'error'));
+});
+
+test('never resolves a relative Editor project path against the broker working directory', () => {
+  const result = auditProcessTable(parseProcessTable(`
+  113 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath .
+  `), { configuredProjectPaths: [process.cwd()], maxConcurrentEditors: 1 });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.editors, [{ pid: 113, projectPath: null }]);
+  assert.deepEqual(result.findings, [{
+    severity: 'error',
+    kind: 'editor_project_unknown',
+    pid: 113,
+    projectPathArgument: '.',
+  }]);
+});
+
+test('keeps batchmode Unity runs out of the routable Editor list', () => {
+  const rows = parseProcessTable(`
+  100 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectpath /ProjectA -useHub
+  120 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -batchmode -nographics -projectPath . -runTests
+  121 120 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/Tools/bee_backend --profile batch
+  `);
+
+  const singleSeat = auditProcessTable(rows, {
+    configuredProjectPaths: ['/ProjectA', '/ProjectB'],
+    maxConcurrentEditors: 1,
+  });
+  assert.deepEqual(singleSeat.editors, [{ pid: 100, projectPath: '/ProjectA' }]);
+  assert.deepEqual(singleSeat.batchProcesses, [{ pid: 120, projectPath: null, projectPathArgument: '.' }]);
+  assert.deepEqual(singleSeat.beeBackends, [{ pid: 121, ppid: 120, editorPid: null, batchPid: 120 }]);
+  assert(singleSeat.findings.some((finding) =>
+    finding.kind === 'batchmode_unity_process' && finding.pid === 120 && finding.severity === 'warning'));
+  // The batch run is neither an unknown/unconfigured Editor nor an orphaned
+  // compiler. It is only one more Unity instance against the seat total.
+  assert.deepEqual(
+    singleSeat.findings.filter((finding) => finding.severity === 'error').map((finding) => finding.kind),
+    ['editor_seat_limit_exceeded'],
+  );
+  assert.deepEqual(singleSeat.findings.find((finding) => finding.kind === 'editor_seat_limit_exceeded'), {
+    severity: 'error',
+    kind: 'editor_seat_limit_exceeded',
+    editorCount: 2,
+    interactiveEditorCount: 1,
+    batchCount: 1,
+    routableEditorCount: 1,
+    maxConcurrentEditors: 1,
+    pids: [100, 120],
+  });
+
+  const twoSeats = auditProcessTable(rows, {
+    configuredProjectPaths: ['/ProjectA', '/ProjectB'],
+    maxConcurrentEditors: 2,
+  });
+  assert.equal(twoSeats.ok, true);
+  assert.deepEqual(twoSeats.editors, [{ pid: 100, projectPath: '/ProjectA' }]);
+});
+
+test('reports how many routable Editors take part in a seat overflow', () => {
+  const overflow = auditProcessTable(parseProcessTable(`
+  100 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath /ProjectA
+  101 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath /ProjectB
+  102 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath /NotManaged
+  `), { configuredProjectPaths: ['/ProjectA', '/ProjectB'], maxConcurrentEditors: 1 });
+  const finding = overflow.findings.find((entry) => entry.kind === 'editor_seat_limit_exceeded');
+  assert.equal(finding.editorCount, 3);
+  assert.equal(finding.routableEditorCount, 2);
+  assert.deepEqual(overflow.batchProcesses, []);
+});
+
+test('retries one failed process-table read with a longer bound before failing closed', async () => {
+  const calls = [];
+  const result = await auditSystemProcesses({ configuredProjectPaths: ['/ProjectA'] }, {
+    listProcessesImpl: async (options) => {
+      calls.push(options);
+      if (calls.length === 1) throw new Error('process audit timed out');
+      return parseProcessTable(`
+      100 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath /ProjectA
+      `);
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.editors, [{ pid: 100, projectPath: '/ProjectA' }]);
+  assert.deepEqual(calls, [undefined, { timeoutMs: 5_000 }]);
+
+  let failures = 0;
+  const failed = await auditSystemProcesses({}, {
+    listProcessesImpl: async () => {
+      failures += 1;
+      throw new Error(`process audit timed out ${failures}`);
+    },
+  });
+  assert.equal(failures, 2);
+  assert.deepEqual(failed.batchProcesses, []);
+  assert(failed.findings.some((finding) =>
+    finding.kind === 'process_audit_failed' && finding.message === 'process audit timed out 2'));
 });
 
 test('does not classify commands that merely mention managed script names', () => {

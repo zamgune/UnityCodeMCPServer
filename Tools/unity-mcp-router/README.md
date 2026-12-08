@@ -24,7 +24,7 @@ flowchart LR
 - 각 프로젝트는 설치 시 `realpath`와 filesystem `dev/inode`로 식별해 immutable prepared config에 고정한다. 설치된 broker/adapter/admin은 시작할 때 외장 프로젝트 경로를 직접 조회하지 않는다. 같은 physical checkout의 alias는 하나로 합치고, 같은 checkout에 서로 다른 `unityBin/extraArgs` profile이 들어오면 시작을 거부한다.
 - 서로 다른 repository의 source 편집은 병행할 수 있지만 같은 repository의 동시 writer는 agent/Git coordination으로 금지한다. Unity import/recompile/test/build validation turn과 heavy 작업은 기본값에서 machine-wide로 하나씩만 허용한다.
 - mutation은 Unity에 전달된 뒤 timeout, 연결 단절 또는 취소가 발생해도 자동 재전송하지 않는다. 결과를 알 수 없으면 `UNKNOWN_OUTCOME`로 journal에 남기고 해당 프로젝트의 mutation을 차단한다.
-- Pipeline이 `Main thread operation timed out after ...ms`를 반환하면 HTTP 응답이 도착했더라도 Unity 내부 작업은 계속될 수 있다. broker는 이를 `UNITY_MAIN_THREAD_TIMEOUT` 사유의 durable `UNKNOWN_OUTCOME`로 기록하고, 재시작 후에도 machine-wide heavy slot을 보류해 모든 프로젝트의 새 import/recompile/test/build를 차단한다. 독립적으로 실제 작업 종료를 확인한 뒤에만 `confirmNoLongerRunning=true`로 해제한다.
+- Pipeline이 `Main thread operation timed out after ...ms`를 반환하면 HTTP 응답이 도착했더라도 Unity 내부 작업은 계속될 수 있다. broker는 이를 `UNITY_MAIN_THREAD_TIMEOUT` 사유의 durable `UNKNOWN_OUTCOME`로 기록하고, 재시작 후에도 그 프로젝트의 heavy slot을 보류해 그 프로젝트의 새 import/recompile/test/build를 차단한다. 다른 프로젝트의 Editor는 별도 process이므로 차단하지 않는다. 독립적으로 실제 작업 종료를 확인한 뒤에만 `confirmNoLongerRunning=true`로 해제한다.
 - Codex/Claude 연결 종료는 다른 client나 shared Unity child를 종료하지 않는다.
 - raw `unity mcp`, legacy adapter, 두 번째 broker, 동일 프로젝트의 중복 Editor, license capacity 초과 Editor는 process audit에서 검출하며 기본 설정은 dispatch를 차단한다. Unity 6000.5.9f1의 알려진 다중 `bee_backend` 충돌에 대비해 고아 `bee_backend` 또는 서로 다른 Editor 세션에 속한 Bee 작업도 차단하되, 한 Editor 아래의 정상적인 복수 Bee 작업은 허용하고 프로세스를 자동 종료하지 않는다.
 
@@ -274,7 +274,7 @@ stateDiagram-v2
   사용할 수 있고, `eval`, test trigger 또는 다른 built-in mutation을 `safe_read`로 약화하는
   config는 startup에서 거부한다.
 - `UNKNOWN_OUTCOME`가 하나라도 남은 프로젝트는 새 mutation이 차단된다. `operation status`로 journal을 확인하고 Unity project state를 독립 검증한 뒤에만 admin resolution을 수행한다.
-- `reasonCode=UNITY_MAIN_THREAD_TIMEOUT`인 outcome은 프로젝트 fence에 더해 global heavy hold를 만든다. `status.budget.heldHeavy`와 `activeHeavy`에 반영되며, safe read는 허용하지만 다른 프로젝트의 heavy mutation도 `GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE`로 거부한다. 이 hold는 broker restart 뒤에도 journal에서 복구된다.
+- `reasonCode=UNITY_MAIN_THREAD_TIMEOUT`인 outcome은 프로젝트 fence에 더해 그 프로젝트의 heavy hold를 만든다. `status.budget.heldHeavy`와 `activeHeavy`에 반영되며, 같은 프로젝트의 heavy 작업은 `PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE`로 거부한다. 다른 프로젝트는 별도 Editor process이므로 막지 않는다(동시에 실행되는 heavy 작업 수 `maxHeavyInFlight`는 그대로 machine-wide다). 이 hold는 broker restart 뒤에도 journal에서 같은 프로젝트 범위로 복구된다.
 - operation journal에는 raw arguments 대신 payload SHA-256만 기록한다.
 
 Pipeline의 다음 비동기 작업은 trigger response로 끝났다고 보지 않는다. broker가 status tool을 poll하고 terminal state까지 heavy/source-refresh lease를 유지하며, broker가 재시작돼도 trigger를 재전송하지 않고 `RUNNING` 추적을 복구한다. 다른 agent가 terminal status를 trigger 응답 ACK보다 먼저 관찰해도 ACK 또는 LOST 결정 전에는 tracker와 lease를 해제하지 않는다. ACK이면 `COMPLETED`, broker restart·adapter disconnect·ACK timeout으로 전달을 증명할 수 없으면 `UNKNOWN_OUTCOME`가 된다. 실제 결과를 확인해 명시적으로 resolve하기 전에는 같은 trigger를 다시 보내지 않는다.

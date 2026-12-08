@@ -2,6 +2,10 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 
 export const PROCESS_AUDIT_TIMEOUT_MS = 2_000;
+// One slow `ps` under import/compile load used to fail the whole audit closed
+// and block every project. A single longer retry absorbs that without ever
+// running two process-table children at once.
+export const PROCESS_AUDIT_RETRY_TIMEOUT_MS = 5_000;
 const PROCESS_AUDIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 
 export function parseProcessTable(text) {
@@ -14,15 +18,29 @@ export function parseProcessTable(text) {
   return processes;
 }
 
-function projectArgument(command) {
+function projectArgumentValue(command) {
   const match = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|(\S+))/i);
   if (!match) return null;
-  const value = match[1] ?? match[2] ?? match[3];
+  return match[1] ?? match[2] ?? match[3];
+}
+
+function projectArgument(command) {
+  const value = projectArgumentValue(command);
+  // `ps` does not expose the observed process's working directory, so a
+  // relative value such as `-projectPath .` cannot be attributed to a project.
+  // Resolving it against the broker's own cwd would invent a path under the
+  // router install. Report it as unknown instead.
+  if (value == null || !path.isAbsolute(value)) return null;
   // Process auditing runs in the broker. Never dereference a configured or
   // observed external-volume path here: a stalled mount could otherwise hang
   // status/doctor before the bounded project-access helper gets a chance to
   // classify it.
   return path.resolve(value);
+}
+
+function relativeProjectArgument(command) {
+  const value = projectArgumentValue(command);
+  return value != null && !path.isAbsolute(value) ? value : null;
 }
 
 function commandWords(command) {
@@ -132,6 +150,13 @@ function isUnityEditorHelper(command) {
     /(?:^|\s)-name(?:\s+|=)(?:"|')?(?:AssetImportWorker\d*|AssetImport)(?:"|'|\s|$)/i.test(command);
 }
 
+// A headless `Unity -batchmode` build/test run is a Unity instance, so it
+// still counts toward the licence seat total. It is not an Editor the router
+// can route to or hand off, though, and must never be mistaken for one.
+function isUnityBatchmode(command) {
+  return /(?:^|\s)-batchmode(?:\s|$)/i.test(command);
+}
+
 function findAncestorEditorPid(proc, processByPid, editorPids) {
   const visited = new Set([proc.pid]);
   let ancestorPid = proc.ppid;
@@ -158,6 +183,8 @@ export function auditProcessTable(processes, {
   const processByPid = new Map(processes.map((proc) => [proc.pid, proc]));
   const findings = [];
   const editors = [];
+  const batchProcesses = [];
+  const relativeEditorArguments = new Map();
   const beeProcesses = [];
 
   for (const proc of processes) {
@@ -176,19 +203,35 @@ export function auditProcessTable(processes, {
       findings.push({ severity: 'error', kind: 'legacy_or_unattached_adapter', pid: proc.pid });
     }
     if (isUnityEditor(proc.command) && !isUnityEditorHelper(proc.command)) {
-      editors.push({ pid: proc.pid, projectPath: projectArgument(proc.command) });
+      const instance = { pid: proc.pid, projectPath: projectArgument(proc.command) };
+      const relative = relativeProjectArgument(proc.command);
+      if (isUnityBatchmode(proc.command)) {
+        batchProcesses.push(Object.freeze(relative == null
+          ? instance
+          : { ...instance, projectPathArgument: relative }));
+      } else {
+        editors.push(instance);
+        if (relative != null) relativeEditorArguments.set(proc.pid, relative);
+      }
     }
     if (isBeeBackend(proc.command)) beeProcesses.push(proc);
   }
 
   const editorPids = new Set(editors.map((editor) => editor.pid));
-  const beeBackends = beeProcesses.map((proc) => Object.freeze({
-    pid: proc.pid,
-    ppid: proc.ppid,
-    editorPid: findAncestorEditorPid(proc, processByPid, editorPids),
-  }));
+  const batchPids = new Set(batchProcesses.map((batch) => batch.pid));
+  const beeBackends = beeProcesses.map((proc) => {
+    const editorPid = findAncestorEditorPid(proc, processByPid, editorPids);
+    // A bee backend compiling for a batchmode run has a live owner: it is not
+    // orphaned, and it is not a second routable Editor session either.
+    const batchPid = editorPid == null
+      ? findAncestorEditorPid(proc, processByPid, batchPids)
+      : null;
+    return Object.freeze(batchPid == null
+      ? { pid: proc.pid, ppid: proc.ppid, editorPid }
+      : { pid: proc.pid, ppid: proc.ppid, editorPid, batchPid });
+  });
   const orphanedBeePids = beeBackends
-    .filter((bee) => bee.editorPid == null)
+    .filter((bee) => bee.editorPid == null && bee.batchPid == null)
     .map((bee) => bee.pid);
   if (orphanedBeePids.length > 0) {
     findings.push({
@@ -205,14 +248,17 @@ export function auditProcessTable(processes, {
       severity: 'error',
       kind: 'bee_backend_multiple_editor_sessions',
       editorPids: beeEditorPids,
-      pids: beeBackends.map((bee) => bee.pid),
+      pids: beeBackends.filter((bee) => bee.editorPid != null).map((bee) => bee.pid),
     });
   }
 
   const byProject = new Map();
   for (const editor of editors) {
     if (!editor.projectPath) {
-      findings.push({ severity: 'error', kind: 'editor_project_unknown', pid: editor.pid });
+      const relative = relativeEditorArguments.get(editor.pid);
+      findings.push(relative == null
+        ? { severity: 'error', kind: 'editor_project_unknown', pid: editor.pid }
+        : { severity: 'error', kind: 'editor_project_unknown', pid: editor.pid, projectPathArgument: relative });
       continue;
     }
     if (!byProject.has(editor.projectPath)) byProject.set(editor.projectPath, []);
@@ -228,19 +274,31 @@ export function auditProcessTable(processes, {
   for (const [projectPath, pids] of byProject) {
     if (pids.length > 1) findings.push({ severity: 'error', kind: 'duplicate_project_editor', projectPath, pids });
   }
-  if (editors.length > maxConcurrentEditors) {
+  for (const batch of batchProcesses) {
+    // Informational: the seat total below decides whether this is a problem.
+    findings.push({ severity: 'warning', kind: 'batchmode_unity_process', ...batch });
+  }
+  const instanceCount = editors.length + batchProcesses.length;
+  if (instanceCount > maxConcurrentEditors) {
     findings.push({
       severity: 'error',
       kind: 'editor_seat_limit_exceeded',
-      editorCount: editors.length,
+      editorCount: instanceCount,
+      interactiveEditorCount: editors.length,
+      batchCount: batchProcesses.length,
+      // Editors the router can actually route to. When this alone is within
+      // the limit, the overflow comes from instances outside the router's
+      // control and must not take an already-open project Editor down with it.
+      routableEditorCount: editors.filter((editor) => configured.has(editor.projectPath)).length,
       maxConcurrentEditors,
-      pids: editors.map((editor) => editor.pid),
+      pids: [...editors, ...batchProcesses].map((instance) => instance.pid),
     });
   }
   return Object.freeze({
     ok: !findings.some((finding) => finding.severity === 'error'),
     findings: Object.freeze(findings),
     editors: Object.freeze(editors),
+    batchProcesses: Object.freeze(batchProcesses),
     beeBackends: Object.freeze(beeBackends),
   });
 }
@@ -268,15 +326,23 @@ export function listProcesses({
 
 export async function auditSystemProcesses(options = {}, {
   listProcessesImpl = listProcesses,
+  retryTimeoutMs = PROCESS_AUDIT_RETRY_TIMEOUT_MS,
 } = {}) {
+  let processes;
   try {
-    return auditProcessTable(await listProcessesImpl(), options);
-  } catch (error) {
-    return Object.freeze({
-      ok: false,
-      findings: Object.freeze([{ severity: 'error', kind: 'process_audit_failed', message: error.message }]),
-      editors: Object.freeze([]),
-      beeBackends: Object.freeze([]),
-    });
+    processes = await listProcessesImpl();
+  } catch {
+    try {
+      processes = await listProcessesImpl({ timeoutMs: retryTimeoutMs });
+    } catch (error) {
+      return Object.freeze({
+        ok: false,
+        findings: Object.freeze([{ severity: 'error', kind: 'process_audit_failed', message: error.message }]),
+        editors: Object.freeze([]),
+        batchProcesses: Object.freeze([]),
+        beeBackends: Object.freeze([]),
+      });
+    }
   }
+  return auditProcessTable(processes, options);
 }

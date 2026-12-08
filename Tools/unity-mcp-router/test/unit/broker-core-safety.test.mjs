@@ -84,6 +84,12 @@ test('idle reconciliation never releases a lease with an open Editor or incomple
     ['missing Editor list', () => ({ ok: true, findings: [], beeBackends: [] })],
     ['missing Bee list', () => ({ ok: true, findings: [], editors: [] })],
     ['Bee still active', () => ({ ok: true, findings: [], editors: [], beeBackends: [{ pid: 5 }] })],
+    ['batchmode run on the owner project', (h) => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 13, projectPath: h.config.projects[0].path }] })],
+    ['batchmode run on an unknown project', () => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 14, projectPath: null, projectPathArgument: '.' }] })],
+    ['batchmode run on a possible alias of the owner project', () => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 15, projectPath: '/AliasToOwnerProject' }] })],
   ];
   for (const [name, audit] of cases) await t.test(name, async (t) => {
     const h = await idleWorkspaceFixture(t);
@@ -1944,7 +1950,7 @@ test('queued mutation gets a fresh forced audit after an older status snapshot',
   assert(!events.includes('must-not-run-on-stale-audit'));
 });
 
-test('an unconfigured or path-unknown Editor blocks dispatch globally', async (t) => {
+test('an unconfigured or path-unknown Editor blocks dispatch for a project without its own open Editor', async (t) => {
   for (const kind of ['unconfigured_editor', 'editor_project_unknown']) {
     const harness = await fixture(t);
     const journal = await OperationJournal.open(harness.config.broker.journalFile);
@@ -1968,6 +1974,210 @@ test('an unconfigured or path-unknown Editor blocks dispatch globally', async (t
     assert.equal(blocked.result?.structuredContent?.code, 'SYSTEM_CONCURRENCY_UNSAFE');
     await core.close();
   }
+});
+
+test('an unconfigured or path-unknown Editor does not block a project whose own Editor is open', async (t) => {
+  for (const kind of ['unconfigured_editor', 'editor_project_unknown']) {
+    const harness = await fixture(t);
+    const journal = await OperationJournal.open(harness.config.broker.journalFile);
+    const core = new BrokerCore({
+      config: harness.config,
+      journal,
+      env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+      processAuditor: async () => ({
+        ok: false,
+        findings: [{ severity: 'error', kind, pid: 993, projectPath: '/SymlinkOrUnknown' }],
+        editors: [
+          { pid: 778, projectPath: harness.config.projects[0].path },
+          { pid: 993, projectPath: kind === 'unconfigured_editor' ? '/SymlinkOrUnknown' : null },
+        ],
+        beeBackends: [],
+      }),
+    });
+    const client = attach(core, 'A', { clientId: `own-editor-${kind}` });
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+    const allowed = await client.request(2, 'tools/call', {
+      name: 'mutate_once', arguments: { marker: `allowed-${kind}` },
+    });
+    assert.equal(allowed.result?.isError, false);
+    await core.close();
+  }
+});
+
+function seatOverflowAudit(harness, { routableEditorCount, editors }) {
+  return {
+    ok: false,
+    findings: [
+      { severity: 'warning', kind: 'batchmode_unity_process', pid: 900, projectPath: null, projectPathArgument: '.' },
+      {
+        severity: 'error',
+        kind: 'editor_seat_limit_exceeded',
+        editorCount: editors.length + 1,
+        interactiveEditorCount: editors.length,
+        batchCount: 1,
+        routableEditorCount,
+        maxConcurrentEditors: harness.config.license.maxConcurrentEditors,
+        pids: [...editors.map((editor) => editor.pid), 900],
+      },
+    ],
+    editors,
+    batchProcesses: [{ pid: 900, projectPath: null, projectPathArgument: '.' }],
+    beeBackends: [],
+  };
+}
+
+test('single-seat: a batchmode run that overflows the seat count stalls only projects without an open Editor', async (t) => {
+  const harness = await fixture(t, {
+    projects: ['A', 'B'],
+    license: { mode: 'single-seat', maxConcurrentEditors: 1 },
+  });
+  const journal = await OperationJournal.open(harness.config.broker.journalFile);
+  const core = new BrokerCore({
+    config: harness.config,
+    journal,
+    editorLifecycle: fakeEditorLifecycle(harness.config),
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => seatOverflowAudit(harness, {
+      routableEditorCount: 1,
+      editors: [{ pid: 778, projectPath: harness.config.projects[0].path }],
+    }),
+    toolRefreshIntervalMs: 0,
+  });
+  t.after(() => core.close());
+  const open = attach(core, 'A', { clientId: 'open-editor-owner' });
+  const closed = attach(core, 'B', { clientId: 'closed-project-client' });
+  for (const client of [open, closed]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+
+  const allowed = await open.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'own-editor-still-served' },
+  });
+  assert.equal(allowed.result?.isError, false);
+  assert((await readFile(harness.stateFile, 'utf8')).includes('own-editor-still-served'));
+
+  const blocked = await closed.request(2, 'tools/call', { name: 'editor_status', arguments: {} });
+  assert.equal(blocked.result.structuredContent.code, 'EDITOR_PROCESS_AUDIT_UNSAFE');
+  assert(blocked.result.structuredContent.findings.some((finding) =>
+    finding.kind === 'editor_seat_limit_exceeded'));
+});
+
+test('a seat overflow among routable Editors still blocks every project', async (t) => {
+  const cases = [
+    [{ mode: 'single-seat', maxConcurrentEditors: 1 }, 'EDITOR_PROCESS_AUDIT_UNSAFE'],
+    [{ mode: 'floating', maxConcurrentEditors: 2 }, 'SYSTEM_CONCURRENCY_UNSAFE'],
+  ];
+  for (const [license, code] of cases) {
+    const harness = await fixture(t, { projects: ['A', 'B', 'C'], license });
+    const journal = await OperationJournal.open(harness.config.broker.journalFile);
+    const editors = harness.config.projects
+      .slice(0, license.maxConcurrentEditors + 1)
+      .map((project, index) => ({ pid: 780 + index, projectPath: project.path }));
+    const core = new BrokerCore({
+      config: harness.config,
+      journal,
+      editorLifecycle: fakeEditorLifecycle(harness.config),
+      env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+      processAuditor: async () => seatOverflowAudit(harness, {
+        routableEditorCount: editors.length,
+        editors,
+      }),
+      toolRefreshIntervalMs: 0,
+    });
+    const client = attach(core, 'A', { clientId: `routable-overflow-${license.mode}` });
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+    const blocked = await client.request(2, 'tools/call', {
+      name: 'mutate_once', arguments: { marker: `must-not-dispatch-${license.mode}` },
+    });
+    assert.equal(blocked.result?.structuredContent?.code, code);
+    assert.equal(core.children.size, 0);
+    await core.close();
+  }
+});
+
+test('a main-thread timeout fences heavy work only for the project whose Editor timed out', async (t) => {
+  const harness = await fixture(t, { projects: ['A', 'B'] });
+  const journal = await OperationJournal.open(harness.config.broker.journalFile);
+  const core = new BrokerCore({
+    config: harness.config,
+    journal,
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => CLEAN_AUDIT,
+  });
+  t.after(() => core.close());
+  const timedOutOwner = attach(core, 'A', { clientId: 'timed-out-owner' });
+  const bystander = attach(core, 'B', { clientId: 'other-project-client' });
+  for (const client of [timedOutOwner, bystander]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+
+  const timedOut = await timedOutOwner.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { mainThreadTimeout: true, marker: 'main-thread-timeout' },
+  });
+  assert.equal(timedOut.result?.structuredContent?.reasonCode, 'UNITY_MAIN_THREAD_TIMEOUT');
+  const operationId = timedOut.result.structuredContent.operationId;
+  assert.deepEqual(core.budget.listHeavyHolds(), [operationId]);
+  assert.equal(core.budget.snapshot().heldHeavy, 1);
+
+  const sameProject = await timedOutOwner.request(3, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'same-project-heavy' },
+  });
+  assert.equal(sameProject.result?.structuredContent?.code, 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE');
+  assert.deepEqual(sameProject.result.structuredContent.operationIds, [operationId]);
+
+  const otherProject = await bystander.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy' },
+  });
+  assert.equal(otherProject.result?.isError, false);
+  // A real adapter acknowledges delivery; without it the bystander's own
+  // mutation would be fenced as undelivered when the broker restarts below.
+  assert.equal(await core.acknowledgeResponse(bystander.clientId, {
+    operationId: readRouterOperationMeta(otherProject.result).routerOperationId,
+    requestId: 2,
+  }), true);
+  const events = await readFile(harness.stateFile, 'utf8');
+  assert(events.includes('other-project-heavy'));
+  assert(!events.includes('same-project-heavy'));
+
+  // The scope survives a broker restart: the hold is rebuilt from the journal
+  // for the same project only.
+  await core.close();
+  const restarted = new BrokerCore({
+    config: harness.config,
+    journal: await OperationJournal.open(harness.config.broker.journalFile),
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => CLEAN_AUDIT,
+  });
+  t.after(() => restarted.close());
+  const [projectA, projectB] = harness.config.projects;
+  assert.deepEqual(restarted.budget.listHeavyHolds(projectA.key), [operationId]);
+  assert.deepEqual(restarted.budget.listHeavyHolds(projectB.key), []);
+  const restartedOwner = attach(restarted, 'A', { clientId: 'timed-out-owner-after-restart' });
+  const restartedBystander = attach(restarted, 'B', { clientId: 'other-project-after-restart' });
+  for (const client of [restartedOwner, restartedBystander]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+  const stillFenced = await restartedOwner.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'same-project-heavy-after-restart' },
+  });
+  assert.equal(stillFenced.result?.structuredContent?.code, 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE');
+  const otherAfterRestart = await restartedBystander.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-after-restart' },
+  });
+  assert.equal(otherAfterRestart.result?.isError, false);
+  const eventsAfterRestart = await readFile(harness.stateFile, 'utf8');
+  assert(eventsAfterRestart.includes('other-project-heavy-after-restart'));
+  assert(!eventsAfterRestart.includes('same-project-heavy-after-restart'));
 });
 
 test('a process conflict appearing while queued is re-audited and blocked before Unity dispatch', async (t) => {

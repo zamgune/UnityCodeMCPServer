@@ -38,12 +38,27 @@ function identityKey(identity) {
   return identity == null ? null : `dev:${identity.dev}:ino:${identity.ino}`;
 }
 
+// macOS assigns `st_dev` when a volume is mounted, so the same external disk
+// comes back under a different device number after a reboot or replug while
+// every inode on it stays the same. Treating that as a replaced project fenced
+// all projects on the volume until the router config was reinstalled. The
+// configured path plus an unchanged inode still identifies the directory; a
+// directory swapped in at the same path has a different inode on any device.
+function identityMatch(expectedIdentity, observedIdentity) {
+  if (expectedIdentity == null || observedIdentity == null) return null;
+  if (String(observedIdentity.ino) !== String(expectedIdentity.ino)) return null;
+  return String(observedIdentity.dev) === String(expectedIdentity.dev)
+    ? 'exact'
+    : 'device-renumbered';
+}
+
 function remediationFor(code, projectPath, executable = process.execPath) {
   if (code === 'DEADLINE_EXCEEDED') {
     return 'Retry after the current queue clears; the caller deadline expired before the access probe completed.';
   }
   if (code === 'PROJECT_IDENTITY_MISMATCH') {
-    return 'Do not dispatch Unity work. Verify the mounted checkout, then regenerate and reinstall the immutable router config.';
+    return 'Do not dispatch Unity work. The directory at this path is not the configured project (its inode changed). ' +
+      'Verify the mounted checkout, then regenerate and reinstall the immutable router config.';
   }
   if (code === 'PROJECT_ACCESS_DENIED') {
     return `Allow Removable Volumes access for ${executable}, then run unity_router_doctor again.`;
@@ -157,7 +172,8 @@ function runProbe(projectPath, projectKey, expectedDev, expectedIno) {
       throw error;
     }
     observedIdentity = { dev: String(rootStat.dev), ino: String(rootStat.ino) };
-    if (identityKey(observedIdentity) !== projectKey) {
+    const match = identityMatch(expectedIdentity, observedIdentity);
+    if (match == null) {
       return resultBase({
         ok: false,
         code: 'PROJECT_IDENTITY_MISMATCH',
@@ -191,7 +207,9 @@ function runProbe(projectPath, projectKey, expectedDev, expectedIno) {
       observedIdentity,
       likelyCause: null,
       remediation: null,
-      details: {},
+      details: match === 'device-renumbered'
+        ? { deviceRenumbered: { expectedDev: String(expectedDev), observedDev: observedIdentity.dev } }
+        : {},
     });
   } catch (error) {
     return classifyProjectAccessError(error, projectPath, process.execPath, {
@@ -251,7 +269,7 @@ function validateProbeResult(value, expected) {
   if (value.ok !== (value.code === 'PROJECT_ACCESS_OK')) {
     throw new Error('project access probe result is internally inconsistent');
   }
-  if (value.ok && identityKey(value.observedIdentity) !== expected.projectKey) {
+  if (value.ok && identityMatch(value.expectedIdentity, value.observedIdentity) == null) {
     throw new Error('successful project access probe did not prove the expected identity');
   }
   return value;
@@ -295,6 +313,7 @@ export class ProjectAccessAuditor {
     this.inFlight = new Map();
     this.terminating = new Map();
     this.activeChildren = new Map();
+    this.loggedDeviceRenumbering = new Set();
     this.closed = false;
   }
 
@@ -454,6 +473,19 @@ export class ProjectAccessAuditor {
     });
   }
 
+  #noteDeviceRenumbering(descriptor, value) {
+    const renumbered = value.ok ? value.details?.deviceRenumbered : null;
+    if (!renumbered) return;
+    const logKey = `${descriptor.projectKey}:${renumbered.observedDev}`;
+    if (this.loggedDeviceRenumbering.has(logKey)) return;
+    this.loggedDeviceRenumbering.add(logKey);
+    this.logger.info('project volume was remounted under a new device number; same inode accepted', {
+      projectPath: descriptor.projectPath,
+      projectKey: descriptor.projectKey,
+      ...renumbered,
+    });
+  }
+
   #failure(descriptor, code, likelyCause, details = {}) {
     return resultBase({
       ok: false,
@@ -579,7 +611,9 @@ export class ProjectAccessAuditor {
           return;
         }
         try {
-          finish(validateProbeResult(JSON.parse(stdout.trim()), descriptor));
+          const value = validateProbeResult(JSON.parse(stdout.trim()), descriptor);
+          this.#noteDeviceRenumbering(descriptor, value);
+          finish(value);
         } catch (error) {
           finish(this.#failure(
             descriptor,

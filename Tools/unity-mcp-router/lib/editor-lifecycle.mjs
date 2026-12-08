@@ -826,6 +826,13 @@ export class EditorLifecycle {
       await this.#finish(job, EDITOR_HANDOFF_STATES.BLOCKED, ['EDITOR_SEAT_LIMIT_EXCEEDED']);
       return null;
     }
+    // A headless Unity run is not in `editors`, but it does hold a licence
+    // seat and may have the target project open. Never close or open an
+    // Editor around it; the handoff can be requested again once it exits.
+    if (Array.isArray(audit?.batchProcesses) && audit.batchProcesses.length > 0) {
+      await this.#finish(job, EDITOR_HANDOFF_STATES.BLOCKED, ['BATCHMODE_UNITY_PROCESS_ACTIVE']);
+      return null;
+    }
     for (const editor of editors) {
       if (!Number.isSafeInteger(editor.pid) || !canonicalPath(editor.projectPath) || !projectByPath(this.config, editor.projectPath)) {
         await this.#finish(job, EDITOR_HANDOFF_STATES.BLOCKED, ['EDITOR_IDENTITY_NOT_EXACT']);

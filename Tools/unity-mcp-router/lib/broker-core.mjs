@@ -1665,6 +1665,18 @@ export class BrokerCore {
         this.toolDiscoveryInFlight.delete(project.key);
       }
     });
+    // Background refreshes after a reload have no awaiter. Observe the
+    // rejection here so a blocked or cancelled discovery is not reported as an
+    // unhandled rejection; callers that await the promise still receive it.
+    state.promise.catch((error) => {
+      if (waiter == null) {
+        this.logger.debug?.('background Unity tool discovery did not complete', {
+          project: this.projectName(project),
+          code: error?.code,
+          message: error?.message ?? String(error),
+        });
+      }
+    });
     return state.promise;
   }
 
@@ -2671,10 +2683,7 @@ export class BrokerCore {
   async #singleSeatInactiveProject(project, { force = false } = {}) {
     if (this.config.license.mode !== 'single-seat') return null;
     const audit = await this.#processAudit({ force });
-    const errorFindings = Array.isArray(audit?.findings)
-      ? audit.findings.filter((finding) => finding?.severity === 'error')
-      : [];
-    if (audit?.ok !== true || errorFindings.length > 0 || !Array.isArray(audit?.editors)) {
+    if (!this.#editorIdentityIsProven(audit, project)) {
       const unavailable = audit?.findings?.some((finding) => finding.kind === 'process_audit_failed');
       return textResult(
         'Unity Editor process identity is not clean, so a project child will not be started.',
@@ -2685,8 +2694,7 @@ export class BrokerCore {
         },
       );
     }
-    const exact = audit.editors.find((editor) => editor.projectPath === project.path);
-    if (exact && audit.editors.length === 1) return null;
+    if (this.#ownEditorIsExact(audit, project)) return null;
     const active = audit.editors.length === 1 ? audit.editors[0] : null;
     return textResult(
       active
@@ -3005,7 +3013,10 @@ export class BrokerCore {
     if (!this.unknownByProject.has(projectKey)) this.unknownByProject.set(projectKey, new Set());
     this.unknownByProject.get(projectKey).add(operationId);
     if (this.journal.get(operationId)?.reasonCode === UNITY_MAIN_THREAD_TIMEOUT_REASON) {
-      this.budget.holdHeavy(operationId);
+      // Scoped to the project whose Editor timed out. Another project's Editor
+      // is a separate process; fencing it too used to stall unrelated work for
+      // as long as this outcome stayed unresolved.
+      this.budget.holdHeavy(operationId, projectKey);
     }
   }
 
@@ -3207,9 +3218,21 @@ export class BrokerCore {
       blockers.push('PROCESS_PROOF_UNAVAILABLE');
     } else {
       if (audit.editors.some((editor) => editor.projectPath === project?.path)) blockers.push('OWNER_EDITOR_OPEN');
+      if (this.#batchRunMayUseProject(audit, project)) blockers.push('OWNER_BATCHMODE_ACTIVE');
       if (audit.beeBackends.length > 0) blockers.push('BEE_PROCESS_ACTIVE');
     }
     return blockers;
+  }
+
+  // A batchmode run is not a routable Editor, but one that has this project
+  // open is still live Unity work on it, so its validation turn is not
+  // provably idle. Only a run on another configured canonical project is
+  // known to be elsewhere: an unknown path, or an absolute path that is not a
+  // configured project, may be a relative path or symlink alias of this one.
+  #batchRunMayUseProject(audit, project) {
+    return Array.isArray(audit?.batchProcesses) && audit.batchProcesses.some((batch) =>
+      batch.projectPath === project?.path
+      || !this.config.projects.some((entry) => entry.path === batch.projectPath));
   }
 
   #workspaceBusyResult() {
@@ -3257,6 +3280,7 @@ export class BrokerCore {
         if (audit?.ok !== true || !Array.isArray(audit.editors) ||
           !Array.isArray(audit.beeBackends) || audit.beeBackends.length > 0 ||
           audit.editors.some((editor) => editor.projectPath === project.path) ||
+          this.#batchRunMayUseProject(audit, project) ||
           this.#workspaceReclaimBlocker(record)) continue;
         this.workspaceUpdates.add(record.token);
         this.workspaceReleaseInFlight = true;
@@ -3666,6 +3690,7 @@ export class BrokerCore {
             message: error?.message ?? String(error),
           }]),
           editors: Object.freeze([]),
+          batchProcesses: Object.freeze([]),
           beeBackends: Object.freeze([]),
         });
       }
@@ -3682,16 +3707,55 @@ export class BrokerCore {
     return trackedPromise;
   }
 
+  #ownEditorIsExact(audit, project) {
+    return Array.isArray(audit?.editors)
+      && audit.editors.filter((editor) => editor.projectPath === project.path).length === 1;
+  }
+
+  // Seat-overflow and unknown/unconfigured-Editor findings describe *other*
+  // Unity instances: a batchmode build, or an Editor of a project this router
+  // does not manage. Unity refuses to open one project twice, so when exactly
+  // one Editor runs with this project's canonical path, those instances are
+  // provably elsewhere and this project's own Editor stays unambiguous.
+  // Blocking it would only stall work that is already safely in progress; the
+  // finding still fails status/doctor and still blocks every project without
+  // an open Editor as well as all Editor handoffs. An overflow among Editors
+  // the router does route to remains a licence-capacity decision and blocks
+  // everyone, exactly as before.
+  #findingConcernsOnlyOtherInstances(finding, audit, project) {
+    if (!this.#ownEditorIsExact(audit, project)) return false;
+    if (finding?.kind === 'editor_project_unknown' || finding?.kind === 'unconfigured_editor') {
+      return true;
+    }
+    if (finding?.kind === 'editor_seat_limit_exceeded') {
+      return Number.isSafeInteger(finding.routableEditorCount)
+        && finding.routableEditorCount <= this.config.license.maxConcurrentEditors;
+    }
+    return false;
+  }
+
+  #editorIdentityIsProven(audit, project) {
+    if (!Array.isArray(audit?.editors)) return false;
+    const errorFindings = Array.isArray(audit.findings)
+      ? audit.findings.filter((finding) => finding?.severity === 'error')
+      : [];
+    // An audit that reports failure without saying why proves nothing.
+    if (audit.ok !== true && errorFindings.length === 0) return false;
+    return errorFindings.every((finding) =>
+      this.#findingConcernsOnlyOtherInstances(finding, audit, project));
+  }
+
   async #systemSafetyViolation(project, classification, {
     force = false,
     requireExactActiveEditor = false,
   } = {}) {
-    const heavyHolds = this.budget.listHeavyHolds();
+    const heavyHolds = this.budget.listHeavyHolds(project.key);
     if (classification.heavy && heavyHolds.length > 0) {
       return textResult(
-        'Unity heavy work is globally fenced because a timed-out main-thread operation may still be running.',
+        `Heavy Unity work for project "${this.projectName(project)}" is fenced because a timed-out ` +
+          'main-thread operation may still be running in its Editor. Other projects are not affected.',
         true,
-        { code: 'GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE', operationIds: heavyHolds },
+        { code: 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE', operationIds: heavyHolds },
       );
     }
     if (this.config.broker.processAuditEnforcement === 'report-only' && !requireExactActiveEditor) {
@@ -3702,12 +3766,12 @@ export class BrokerCore {
       if (this.config.broker.processAuditEnforcement === 'report-only') return false;
       if (finding.severity !== 'error') return false;
       if (finding.kind === 'process_audit_failed') return true;
+      if (finding.kind === 'duplicate_broker') return true;
       if (
-        finding.kind === 'duplicate_broker'
-        || finding.kind === 'editor_seat_limit_exceeded'
+        finding.kind === 'editor_seat_limit_exceeded'
         || finding.kind === 'editor_project_unknown'
         || finding.kind === 'unconfigured_editor'
-      ) return true;
+      ) return !this.#findingConcernsOnlyOtherInstances(finding, audit, project);
       if (finding.kind === 'duplicate_project_editor') return finding.projectPath === project.path;
       if (finding.kind === 'direct_unmanaged_unity_mcp') {
         return classification.mutation || finding.projectPath == null || finding.projectPath === project.path;
@@ -3727,15 +3791,14 @@ export class BrokerCore {
       );
     }
     if (requireExactActiveEditor && this.config.license.mode === 'single-seat') {
-      if (audit?.ok !== true || !Array.isArray(audit.editors)) {
+      if (!this.#editorIdentityIsProven(audit, project)) {
         return textResult(
           'Unity Editor process identity is not clean at mutation dispatch.',
           true,
           { code: 'EDITOR_PROCESS_AUDIT_UNSAFE', findings: audit?.findings ?? [] },
         );
       }
-      const exact = audit.editors.find((editor) => editor.projectPath === project.path);
-      if (!exact || audit.editors.length !== 1) {
+      if (!this.#ownEditorIsExact(audit, project)) {
         return textResult(
           `The exact single-seat Unity Editor for "${project.path}" is no longer active.`,
           true,

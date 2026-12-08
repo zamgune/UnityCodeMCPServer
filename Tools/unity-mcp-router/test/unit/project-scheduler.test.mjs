@@ -281,6 +281,29 @@ test('expired queued work is rejected before dispatch', async () => {
   scheduler.close();
 });
 
+test('a project-scoped heavy hold fences only that project', () => {
+  const budget = new SchedulerBudget({ maxPendingTotal: 8, maxHeavyInFlight: 1 });
+
+  assert.equal(budget.holdHeavy('timed-out-test-run', 'project-a'), true);
+  assert.equal(budget.holdHeavy('timed-out-test-run', 'project-b'), false);
+  assert.deepEqual(budget.listHeavyHolds(), ['timed-out-test-run']);
+  assert.deepEqual(budget.listHeavyHolds('project-a'), ['timed-out-test-run']);
+  assert.deepEqual(budget.listHeavyHolds('project-b'), []);
+  // Drain and idle checks still see the unresolved hold machine-wide.
+  assert.equal(budget.snapshot().activeHeavy, 1);
+  assert.equal(budget.snapshot().heldHeavy, 1);
+
+  assert.equal(budget.tryStart({ heavy: true, projectKey: 'project-a' }), false);
+  assert.equal(budget.tryStart({ heavy: true, projectKey: 'project-b' }), true);
+  // The machine-wide running limit is unchanged: one heavy operation at a time.
+  assert.equal(budget.tryStart({ heavy: true, projectKey: 'project-c' }), false);
+  budget.finish(HEAVY);
+
+  assert.equal(budget.releaseHeavyHold('timed-out-test-run'), true);
+  assert.equal(budget.tryStart({ heavy: true, projectKey: 'project-a' }), true);
+  budget.finish(HEAVY);
+});
+
 test('a durable heavy hold consumes the global slot until explicitly released', async () => {
   const budget = new SchedulerBudget({ maxPendingTotal: 8, maxHeavyInFlight: 1 });
 

@@ -1520,7 +1520,7 @@ test('timed-out mutation quarantines its child and fences the project before lat
   assert.equal(events.filter((event) => event.kind === 'call-start' && event.marker === 'write-after-resolution').length, 1);
 });
 
-test('Unity main-thread timeout survives restart and globally fences heavy work until confirmed terminal', { timeout: 30_000 }, async (t) => {
+test('Unity main-thread timeout survives restart and fences only that project\'s heavy work until confirmed terminal', { timeout: 30_000 }, async (t) => {
   const harness = await createHarness();
   const clients = [];
   t.after(async () => {
@@ -1569,15 +1569,20 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
     'UNITY_MAIN_THREAD_TIMEOUT',
   );
 
-  const blockedAcrossProjects = await firstB.request('tools/call', {
-    name: 'mutate_once', arguments: { marker: 'globally-blocked-heavy' },
+  const blockedSameProject = await firstA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'project-blocked-heavy' },
   });
   assert.equal(
-    blockedAcrossProjects.result?.structuredContent?.code,
-    'GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE',
+    blockedSameProject.result?.structuredContent?.code,
+    'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE',
   );
+  // The other project's Editor is a separate process and keeps working.
+  const otherProjectHeavy = await firstB.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-during-hold' },
+  });
+  assert.equal(otherProjectHeavy.result?.isError, false);
   const readDuringHold = await firstB.request('tools/call', {
-    name: 'editor_status', arguments: { marker: 'safe-read-during-global-hold' },
+    name: 'editor_status', arguments: { marker: 'safe-read-during-project-hold' },
   });
   assert.equal(readDuringHold.result?.isError, false);
 
@@ -1604,6 +1609,17 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
   });
   assert.equal(status.result?.structuredContent?.budget?.activeHeavy, 1);
   assert.equal(status.result?.structuredContent?.budget?.heldHeavy, 1);
+  const blockedAfterRestart = await restartedA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'project-blocked-after-restart' },
+  });
+  assert.equal(
+    blockedAfterRestart.result?.structuredContent?.code,
+    'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE',
+  );
+  const otherProjectAfterRestart = await restartedB.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-after-restart' },
+  });
+  assert.equal(otherProjectAfterRestart.result?.isError, false);
 
   const unconfirmed = await restartedA.request('tools/call', {
     name: 'unity_router_operation_resolve',
@@ -1628,8 +1644,8 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
   });
   assert.equal(status.result?.structuredContent?.budget?.activeHeavy, 0);
   assert.equal(status.result?.structuredContent?.budget?.heldHeavy, 0);
-  const afterResolution = await restartedB.request('tools/call', {
-    name: 'mutate_once', arguments: { marker: 'after-global-hold-resolution' },
+  const afterResolution = await restartedA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'after-project-hold-resolution' },
   });
   assert.equal(afterResolution.result?.isError, false);
 });
