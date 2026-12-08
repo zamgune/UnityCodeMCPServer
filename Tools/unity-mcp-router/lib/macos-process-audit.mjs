@@ -24,57 +24,59 @@ function projectArgumentValue(command) {
   return match[1] ?? match[2] ?? match[3];
 }
 
+// How many leading words of the text after the flag are tried as the path.
+const PROJECT_PATH_MAX_WORDS = 64;
+
 // `ps` joins the arguments with single spaces and drops their quoting, so the
 // argument boundaries are gone: a path that contains whitespace arrives as
-// several words, and its first word alone can be another configured project
-// ("/Work/Game" for "/Work/Game B"). Read the text after the flag as the
-// longest configured path it starts with at an argument boundary, and report
-// the path as unknown whenever a configured project could still be hiding
-// behind a shorter reading.
+// several words and could end after any of them. Each such cut is a candidate
+// path. A candidate is plausible when what follows it is the end of the line
+// or a word starting with "-", which is how Unity's own arguments begin.
+// A configured project is accepted only when it is the single configured path
+// the text can plausibly mean. When two fit, nothing here can tell them apart
+// and the path is unknown, so the open Editor of one configured project is
+// never reported as another's.
 function projectArgument(command, configuredPaths = []) {
   const flag = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
   if (!flag) return null;
   const rest = flag[1];
-  let value = null;
-  let after = '';
-  let quoted = false;
-  for (const candidate of configuredPaths) {
-    if (!rest.startsWith(candidate)) continue;
-    // A trailing slash names the same directory.
-    const boundary = rest.slice(candidate.length).match(/^\/*(?=\s|$)/);
-    if (!boundary || (value != null && candidate.length <= value.length)) continue;
-    value = candidate;
-    after = rest.slice(candidate.length + boundary[0].length);
-  }
-  if (value == null) {
-    const word = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
-    if (!word) return null;
-    const raw = word[1] ?? word[2] ?? word[3];
-    // `ps` does not expose the observed process's working directory, so a
-    // relative value such as `-projectPath .` cannot be attributed to a
-    // project. Resolving it against the broker's own cwd would invent a path
-    // under the router install. Report it as unknown instead.
-    if (!path.isAbsolute(raw)) return null;
-    // Process auditing runs in the broker. Never dereference a configured or
-    // observed external-volume path here: a stalled mount could otherwise hang
-    // status/doctor before the bounded project-access helper gets a chance to
-    // classify it.
-    value = path.resolve(raw);
-    after = rest.slice(word[0].length);
-    quoted = word[3] == null;
-  }
-  // Unity's own arguments start with "-". A next word that does not may be the
-  // rest of a longer path. When a configured project extends this reading by
-  // whitespace, nothing here can tell the two apart, so the path is unknown.
-  const nextWord = after.trim().split(/\s+/)[0];
-  if (!quoted && nextWord && !nextWord.startsWith('-')) {
-    for (const other of configuredPaths) {
-      if (other.length > value.length && other.startsWith(value) && /\s/.test(other[value.length])) {
-        return null;
-      }
+  const first = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  if (!first) return null;
+  const raw = first[1] ?? first[2] ?? first[3];
+  // `ps` does not expose the observed process's working directory, so a
+  // relative value such as `-projectPath .` cannot be attributed to a project.
+  // Resolving it against the broker's own cwd would invent a path under the
+  // router install. Report it as unknown instead.
+  if (!path.isAbsolute(raw)) return null;
+  // Process auditing runs in the broker. Never dereference a configured or
+  // observed external-volume path here: a stalled mount could otherwise hang
+  // status/doctor before the bounded project-access helper gets a chance to
+  // classify it.
+  const firstWordPath = path.resolve(raw);
+  // Explicit quoting keeps the boundary.
+  if (first[3] == null) return firstWordPath;
+
+  const configured = configuredPaths instanceof Set ? configuredPaths : new Set(configuredPaths);
+  const possible = new Set();
+  const plausible = new Set();
+  const gap = /\s+|$/g;
+  for (let cuts = 0, match = gap.exec(rest); match && cuts < PROJECT_PATH_MAX_WORDS; cuts += 1, match = gap.exec(rest)) {
+    const candidate = path.resolve(rest.slice(0, match.index));
+    if (configured.has(candidate)) {
+      possible.add(candidate);
+      const next = rest.slice(match.index + match[0].length);
+      if (next === '' || next.startsWith('-')) plausible.add(candidate);
     }
+    if (match[0] === '') break;
   }
-  return value;
+  if (plausible.size === 1) return [...plausible][0];
+  if (plausible.size > 1) return null;
+  // No configured project fits cleanly. Keep the first-word reading unless a
+  // different configured project could still be the real path behind it.
+  for (const candidate of possible) {
+    if (candidate !== firstWordPath) return null;
+  }
+  return firstWordPath;
 }
 
 function relativeProjectArgument(command) {

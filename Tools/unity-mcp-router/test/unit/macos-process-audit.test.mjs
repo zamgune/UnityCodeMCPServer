@@ -262,20 +262,35 @@ test('a project path with whitespace is not mistaken for the configured project 
     { pid: 110, projectPath: '/Work/Game' },
   ]);
 
-  // Anything else that could still be the longer project is unknown, never the shorter one.
-  for (const spelling of ['/Work/Game Beta -useHub', '/Work/Game B/Sub -useHub', '/Work//Game B -useHub', '/Work/Game B']) {
-    const ambiguous = auditProcessTable(parseProcessTable(`
-    100 1 ${unity} -projectpath ${spelling}
-    `), { configuredProjectPaths: ['/Work/Game', '/Work/Game B', '/Work/Game B Two'], maxConcurrentEditors: 2 });
-    if (spelling === '/Work/Game B') {
-      // Exactly a configured path, and the still longer sibling is not spelled out.
-      assert.deepEqual(ambiguous.editors, [{ pid: 100, projectPath: '/Work/Game B' }], spelling);
-      continue;
-    }
-    assert.equal(ambiguous.ok, false, spelling);
-    assert.deepEqual(ambiguous.editors, [{ pid: 100, projectPath: null }], spelling);
-    assert(ambiguous.findings.some((finding) => finding.kind === 'editor_project_unknown'), spelling);
+  const read = (spelling, configuredProjectPaths) => auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath ${spelling}
+  `), { configuredProjectPaths, maxConcurrentEditors: 2 });
+  const three = ['/Work/Game', '/Work/Game B', '/Work/Game B Two'];
+
+  // Other spellings of the longer project still resolve to it.
+  for (const spelling of ['/Work//Game B -useHub', '/Work/Game/../Game B -useHub', '/Work/Game B']) {
+    assert.deepEqual(read(spelling, three).editors, [{ pid: 100, projectPath: '/Work/Game B' }], spelling);
   }
+
+  // The longer project followed by a word that is not a flag fits neither project cleanly.
+  const trailingWord = read('/Work/Game B extra -useHub', three);
+  assert.equal(trailingWord.ok, false);
+  assert.deepEqual(trailingWord.editors, [{ pid: 100, projectPath: null }]);
+  assert(trailingWord.findings.some((finding) => finding.kind === 'editor_project_unknown'));
+
+  // A project whose name continues with a flag-like word cannot be told from
+  // its shorter sibling launched with that flag: unknown, whatever the spelling.
+  for (const spelling of ['/Work/Game -Beta -useHub', '/Work//Game -Beta -useHub', '/Work/Game -Beta']) {
+    const flagLike = read(spelling, ['/Work/Game', '/Work/Game -Beta']);
+    assert.equal(flagLike.ok, false, spelling);
+    assert.deepEqual(flagLike.editors, [{ pid: 100, projectPath: null }], spelling);
+  }
+
+  // An ordinary launch stays readable even next to flag-like project names.
+  const withLogFile = read('/Work/Game -logFile /tmp/game.log -useHub',
+    ['/Work/Game', '/Work/Game -logFile', '/Work/Game -logFile Backup']);
+  assert.equal(withLogFile.ok, true);
+  assert.deepEqual(withLogFile.editors, [{ pid: 100, projectPath: '/Work/Game' }]);
 
   // A path that is not configured keeps the old first-word reading and fails closed.
   const unknownSibling = auditProcessTable(parseProcessTable(`
@@ -284,6 +299,41 @@ test('a project path with whitespace is not mistaken for the configured project 
   assert.equal(unknownSibling.ok, false);
   assert(unknownSibling.findings.some((finding) =>
     finding.kind === 'unconfigured_editor' && finding.projectPath === '/Other/My'));
+});
+
+test('an open configured project is read as itself or as unknown, never as another configured project', () => {
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity';
+  const names = ['Game', 'Game B', 'Game B Two', 'Game -Beta', 'Game -logFile', 'Game -logFile Backup'];
+  const spellings = [
+    (name) => `/Work/${name}`,
+    (name) => `/Work/${name}/`,
+    (name) => `/Work//${name}`,
+  ];
+  // What Unity appends after the project path starts with a flag, or is nothing.
+  const tails = ['', ' -useHub -hubIPC', ' -logFile /tmp/editor.log -useHub', ' -Beta', ' -executeMethod Build.Run -quit'];
+  let checked = 0;
+  for (let mask = 1; mask < 2 ** names.length; mask += 1) {
+    const configuredNames = names.filter((_, index) => mask & (2 ** index));
+    if (configuredNames.length > 3) continue;
+    const configuredProjectPaths = configuredNames.map((name) => `/Work/${name}`);
+    const plainNames = configuredNames.every((name) => !name.includes(' -'));
+    for (const name of configuredNames) {
+      for (const spell of spellings) {
+        for (const tail of tails) {
+          const line = `100 1 ${unity} -projectpath ${spell(name)}${tail}`;
+          const { editors } = auditProcessTable(parseProcessTable(line), { configuredProjectPaths, maxConcurrentEditors: 3 });
+          const context = `${JSON.stringify(configuredProjectPaths)} <- ${line}`;
+          assert.equal(editors.length, 1, context);
+          const expected = `/Work/${name}`;
+          assert(editors[0].projectPath === expected || editors[0].projectPath === null, context);
+          // Without flag-like project names the reading is never ambiguous.
+          if (plainNames) assert.equal(editors[0].projectPath, expected, context);
+          checked += 1;
+        }
+      }
+    }
+  }
+  assert(checked > 500);
 });
 
 test('a batchmode run started by an Editor owns its own compiler', () => {
