@@ -222,6 +222,14 @@ test('persisted stale lease can be reconciled after restart only with fresh Edit
   });
   t.after(() => restored.close());
   assert.equal(restored.workspaceRecords.has(h.token), true);
+  // Owner activity is not persisted, so the restart itself counts as activity:
+  // a stale heartbeat alone must not let the turn go right after a restart.
+  await restored.reconcileIdleWorkspaces();
+  assert.equal(restored.workspaceRecords.has(h.token), true);
+  assert.equal(restored.workspaceStore.list().length, 1);
+  assert.equal(restored.leases.list().length, 1);
+  // Once a full idle window has passed in the restarted broker, it is reclaimed.
+  restored.workspaceRecords.get(h.token).lastActivityAt = Date.now() - 180_000;
   await restored.reconcileIdleWorkspaces();
   assert.equal(restored.workspaceRecords.size, 0);
   assert.equal(restored.workspaceStore.list().length, 0);

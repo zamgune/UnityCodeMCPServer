@@ -24,7 +24,27 @@ function projectArgumentValue(command) {
   return match[1] ?? match[2] ?? match[3];
 }
 
-function projectArgument(command) {
+// `ps` joins the arguments with single spaces and drops their quoting, so a
+// path that contains whitespace arrives as several words and the first word
+// alone can be another configured project ("/Work/Game" for "/Work/Game B").
+// Prefer the longest configured path that the text after the flag starts with
+// at an argument boundary.
+function configuredProjectArgument(command, configuredPaths) {
+  const match = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
+  if (!match) return null;
+  const rest = match[1];
+  let best = null;
+  for (const candidate of configuredPaths) {
+    const atBoundary = rest === candidate
+      || (rest.startsWith(candidate) && /\s/.test(rest[candidate.length]));
+    if (atBoundary && (best == null || candidate.length > best.length)) best = candidate;
+  }
+  return best;
+}
+
+function projectArgument(command, configuredPaths = []) {
+  const configuredMatch = configuredProjectArgument(command, configuredPaths);
+  if (configuredMatch != null) return configuredMatch;
   const value = projectArgumentValue(command);
   // `ps` does not expose the observed process's working directory, so a
   // relative value such as `-projectPath .` cannot be attributed to a project.
@@ -196,14 +216,14 @@ export function auditProcessTable(processes, {
         severity: 'error',
         kind: 'direct_unmanaged_unity_mcp',
         pid: proc.pid,
-        projectPath: projectArgument(proc.command),
+        projectPath: projectArgument(proc.command, configured),
       });
     }
     if (!managedAdapters.has(proc.pid) && isRouterAdapter(proc.command)) {
       findings.push({ severity: 'error', kind: 'legacy_or_unattached_adapter', pid: proc.pid });
     }
     if (isUnityEditor(proc.command) && !isUnityEditorHelper(proc.command)) {
-      const instance = { pid: proc.pid, projectPath: projectArgument(proc.command) };
+      const instance = { pid: proc.pid, projectPath: projectArgument(proc.command, configured) };
       const relative = relativeProjectArgument(proc.command);
       if (isUnityBatchmode(proc.command)) {
         batchProcesses.push(Object.freeze(relative == null
@@ -240,15 +260,20 @@ export function auditProcessTable(processes, {
       pids: orphanedBeePids,
     });
   }
-  const beeEditorPids = [...new Set(beeBackends
-    .map((bee) => bee.editorPid)
+  // A compile session belongs to an interactive Editor or to a batchmode run.
+  // Two at once are reported whichever kind they are: keeping batch runs out
+  // of the routable Editor list must not hide their compiler from this check.
+  const beeSessionPids = [...new Set(beeBackends
+    .map((bee) => bee.editorPid ?? bee.batchPid)
     .filter(Number.isSafeInteger))];
-  if (beeEditorPids.length > 1) {
+  if (beeSessionPids.length > 1) {
     findings.push({
       severity: 'error',
       kind: 'bee_backend_multiple_editor_sessions',
-      editorPids: beeEditorPids,
-      pids: beeBackends.filter((bee) => bee.editorPid != null).map((bee) => bee.pid),
+      editorPids: beeSessionPids,
+      pids: beeBackends
+        .filter((bee) => bee.editorPid != null || bee.batchPid != null)
+        .map((bee) => bee.pid),
     });
   }
 

@@ -3172,7 +3172,11 @@ export class BrokerCore {
       return;
     }
     if (remaining <= 0) this.leases.sweep(Date.now() + 2);
-    this.workspaceRecords.set(persisted.token, { ...persisted, internalLease });
+    // Owner tool activity is tracked in memory only, so a restart forgets how
+    // recently the owner was working. Count the restart itself as activity:
+    // no restored turn is reclaimed as idle until a full idle window has
+    // passed in this process.
+    this.workspaceRecords.set(persisted.token, { ...persisted, internalLease, lastActivityAt: Date.now() });
   }
 
   #workspaceSnapshot(record) {

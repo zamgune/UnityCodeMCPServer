@@ -196,6 +196,70 @@ test('keeps batchmode Unity runs out of the routable Editor list', () => {
   assert.deepEqual(twoSeats.editors, [{ pid: 100, projectPath: '/ProjectA' }]);
 });
 
+test('a batchmode compile next to an Editor compile is still two compile sessions', () => {
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents';
+  const both = auditProcessTable(parseProcessTable(`
+  100 1 ${unity}/MacOS/Unity -projectpath /ProjectA -useHub
+  101 100 ${unity}/Tools/bee_backend --profile editor
+  120 1 ${unity}/MacOS/Unity -batchmode -nographics -projectPath /ProjectB -runTests
+  121 120 ${unity}/Tools/bee_backend --profile batch
+  `), { configuredProjectPaths: ['/ProjectA', '/ProjectB'], maxConcurrentEditors: 2 });
+  assert.equal(both.ok, false);
+  assert.deepEqual(both.findings.find((finding) => finding.kind === 'bee_backend_multiple_editor_sessions'), {
+    severity: 'error',
+    kind: 'bee_backend_multiple_editor_sessions',
+    editorPids: [100, 120],
+    pids: [101, 121],
+  });
+  assert.deepEqual(both.editors, [{ pid: 100, projectPath: '/ProjectA' }]);
+
+  // A batch run compiling on its own is one session and stays clean.
+  const batchOnly = auditProcessTable(parseProcessTable(`
+  100 1 ${unity}/MacOS/Unity -projectpath /ProjectA -useHub
+  120 1 ${unity}/MacOS/Unity -batchmode -nographics -projectPath /ProjectB -runTests
+  121 120 ${unity}/Tools/bee_backend --profile batch
+  122 120 ${unity}/Tools/bee_backend --profile batch-2
+  `), { configuredProjectPaths: ['/ProjectA', '/ProjectB'], maxConcurrentEditors: 2 });
+  assert.equal(batchOnly.ok, true);
+});
+
+test('a project path with whitespace is not mistaken for the configured project it starts with', () => {
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity';
+  const options = { configuredProjectPaths: ['/Work/Game', '/Work/Game B'], maxConcurrentEditors: 2 };
+
+  // `ps` prints the arguments unquoted, so the longer project arrives as two words.
+  const longer = auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath /Work/Game B -useHub -hubIPC
+  `), options);
+  assert.equal(longer.ok, true);
+  assert.deepEqual(longer.editors, [{ pid: 100, projectPath: '/Work/Game B' }]);
+
+  const shorter = auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath /Work/Game -useHub -hubIPC
+  `), options);
+  assert.deepEqual(shorter.editors, [{ pid: 100, projectPath: '/Work/Game' }]);
+
+  const bothOpen = auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath /Work/Game -useHub
+  110 1 ${unity} -projectPath /Work/Game B
+  120 1 ${unity} -batchmode -projectPath=/Work/Game B
+  `), { ...options, maxConcurrentEditors: 3 });
+  assert.deepEqual(bothOpen.editors, [
+    { pid: 100, projectPath: '/Work/Game' },
+    { pid: 110, projectPath: '/Work/Game B' },
+  ]);
+  assert.deepEqual(bothOpen.batchProcesses, [{ pid: 120, projectPath: '/Work/Game B' }]);
+  assert.equal(bothOpen.findings.some((finding) => finding.kind === 'duplicate_project_editor'), false);
+
+  // A path that is not configured keeps the old first-word reading and fails closed.
+  const unknownSibling = auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath /Other/My Project -useHub
+  `), options);
+  assert.equal(unknownSibling.ok, false);
+  assert(unknownSibling.findings.some((finding) =>
+    finding.kind === 'unconfigured_editor' && finding.projectPath === '/Other/My'));
+});
+
 test('reports how many routable Editors take part in a seat overflow', () => {
   const overflow = auditProcessTable(parseProcessTable(`
   100 1 /Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity -projectPath /ProjectA
