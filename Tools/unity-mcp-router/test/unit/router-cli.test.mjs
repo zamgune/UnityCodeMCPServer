@@ -257,6 +257,7 @@ test('workspace guard acquires and releases in one session while forwarding comm
     'unity_router_workspace_begin', 'unity_router_workspace_end',
   ]);
   assert.deepEqual(spawned[0].args, ['--child-flag']);
+  assert.equal(calls[0].arguments.waitSec, 30);
   assert.equal(calls[1].arguments.leaseToken, 'lease-1');
   assert.match(io.stdout(), /lease acquired/);
   assert.match(io.stdout(), /lease released/);

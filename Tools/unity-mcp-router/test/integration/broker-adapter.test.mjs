@@ -2083,6 +2083,40 @@ test('a recovered async recompile keeps one reload generation through a late chi
   }, { timeoutMs: 5_000, intervalMs: 100, message: 'recovered recompile terminal fence' });
 });
 
+test('two adapters receive explicit workspace contention and then transfer ownership after end', { timeout: 30_000 }, async (t) => {
+  const harness = await createHarness();
+  const owner = new StdioMcpClient({ configPath: harness.configPath, defaultProject: 'a', env: harness.env });
+  const contender = new StdioMcpClient({ configPath: harness.configPath, defaultProject: 'b', env: harness.env });
+  t.after(async () => {
+    await Promise.allSettled([owner.close(), contender.close()]);
+    await stopBroker(harness);
+    await rm(harness.root, { recursive: true, force: true });
+  });
+  await Promise.all([owner.initialize(), contender.initialize()]);
+  const begun = await owner.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: { ttlSec: 600 },
+  });
+  const token = begun.result.structuredContent.token;
+  const blocked = await contender.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  }, { timeoutMs: 2_000 });
+  assert.equal(blocked.result.structuredContent.code, 'WORKSPACE_BUSY');
+  assert.equal(blocked.result.structuredContent.workspaces.length, 1);
+  assert.equal(JSON.stringify(blocked).includes(token), false);
+  assert.deepEqual(blocked.result.structuredContent.operations, []);
+  await owner.request('tools/call', {
+    name: 'unity_router_workspace_end', arguments: { leaseToken: token },
+  });
+  const next = await contender.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  });
+  assert.notEqual(next.result.structuredContent.token, token);
+  const end = await contender.request('tools/call', {
+    name: 'unity_router_workspace_end', arguments: { leaseToken: next.result.structuredContent.token },
+  });
+  assert.equal(end.result.structuredContent.state, 'RELEASED');
+});
+
 test('workspace lease survives broker crash and only its exact adapter session may keep writing', { timeout: 30_000 }, async (t) => {
   const harness = await createHarness();
   const owner = new StdioMcpClient({ configPath: harness.configPath, defaultProject: 'a', env: harness.env, admin: true });

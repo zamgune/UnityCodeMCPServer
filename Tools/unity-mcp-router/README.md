@@ -235,7 +235,11 @@ terminal이면 검증하지 말고 원래 token으로 즉시 end한다. end가
 license/editor 위반이 생기면 validation turn 발급·연장을 거부한다. 같은 adapter session이
 broker socket만 재연결하면 durable upsert 중이던 lease도 새 connection에 다시 연결된다.
 adapter disconnect만으로 lease가 해제되지 않으며 broker restart 뒤에도 durable fence가
-복구된다. 전체 상태, blocker와 canary 조건은
+복구된다. `workspace_begin`은 점유 중이면 기본적으로 `WORKSPACE_BUSY`와 소유 프로젝트,
+마지막 활동, blocker를 즉시 반환한다. `waitSec`로 명시한 경우에만 제한된 queue 대기를 한다
+(CLI guard는 최대 30초). 120초 이상 owner 활동이 없고 exact Editor 부재와 모든 작업 종료를
+증명한 닫힌 프로젝트의 turn은 자동 회수한다. 열린 Editor나 미확정 결과는 회수하지 않는다.
+전체 상태, blocker와 canary 조건은
 [single-seat handoff 문서](docs/SINGLE-SEAT-HANDOFF.md)를 따른다.
 
 ## 안전 상태와 재시도 규칙

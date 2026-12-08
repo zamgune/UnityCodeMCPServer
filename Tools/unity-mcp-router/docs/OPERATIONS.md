@@ -342,6 +342,18 @@ entitlement 확인 뒤에만 candidate config를 다음처럼 새 versioned depl
 - lease TTL 만료는 capacity를 다른 agent에 자동 양도하지 않는다. `orphaned`로 남아 fail-closed 한다.
 - workspace lease는 durable file에 기록돼 broker restart 뒤 복구된다. 같은 client/session만 heartbeat/end할 수 있다.
 
+`workspace_begin`의 기본 busy 동작은 즉시 `WORKSPACE_BUSY` 진단을 반환하는 것이다.
+명시적 `waitSec` (0~300)만 queue 대기를 사용하며 deadline에도 동일한 구조화 진단을 반환한다.
+CLI guard는 30초를 요청한다. owner는 60초 이내 간격으로 heartbeat하고 실제 검증이 끝나면
+즉시 end해야 한다. 채팅이 열려 있다는 이유로 turn을 유지하지 않는다.
+
+workspace에 한해 120초 이상 owner tool 호출/heartbeat가 없고 fresh process audit가 exact
+Editor 부재, Bee 작업 없음과 안전한 process 상태를 증명하면 자동 회수를 시도한다. 모든
+pending/tracked/journal 작업, handoff, recovery/UNKNOWN_OUTCOME fence, 다른 global lease가
+없어야 한다. heartbeat/end와 durable removal은 경합하지 않으며, 삭제 기록이 먼저 확정된 후
+capacity를 돌려준다. write 실패는 점유 유지, rename 후 durability 불확실성은 drain이다.
+30초 sweep 및 새 begin 요청에서 검사하며, 열린 Editor는 자동 유휴 판정하지 않는다.
+
 validation 시작 전:
 
 1. source 편집의 repository ownership과 dirty fingerprint를 기록한다.

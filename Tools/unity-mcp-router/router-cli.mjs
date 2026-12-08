@@ -464,6 +464,7 @@ async function runWorkspaceGuard(options, session, runtime) {
   const begin = await invokeTool(session, 'unity_router_workspace_begin', {
     ...(options.project ? { project: options.project } : {}),
     ttlSec,
+    waitSec: 30,
   });
   if (!begin.ok) {
     writeLine(runtime.io.stderr, begin.output);
