@@ -24,18 +24,21 @@ function projectArgumentValue(command) {
   return match[1] ?? match[2] ?? match[3];
 }
 
-// How many leading words of the text after the flag are tried as the path.
-const PROJECT_PATH_MAX_WORDS = 64;
+// How many places the path could end at are examined before giving up. A real
+// Unity launch has a few dozen words after the flag at most.
+const PROJECT_PATH_MAX_CUTS = 256;
 
 // `ps` joins the arguments with single spaces and drops their quoting, so the
 // argument boundaries are gone: a path that contains whitespace arrives as
-// several words and could end after any of them. Each such cut is a candidate
-// path. A candidate is plausible when what follows it is the end of the line
-// or a word starting with "-", which is how Unity's own arguments begin.
+// several words and could end at any whitespace character or at the end of
+// the line. Each such cut is a candidate path. A candidate is plausible when
+// what follows it is nothing or a word starting with "-", which is how
+// Unity's own arguments begin.
 // A configured project is accepted only when it is the single configured path
-// the text can plausibly mean. When two fit, nothing here can tell them apart
-// and the path is unknown, so the open Editor of one configured project is
-// never reported as another's.
+// the text can plausibly mean. When two fit, or when there are more cuts than
+// are examined, nothing here can tell which one is meant and the path is
+// unknown. So an open Editor whose argument resolves to a configured project
+// is read as that project or as unknown, never as another configured project.
 function projectArgument(command, configuredPaths = []) {
   const flag = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
   if (!flag) return null;
@@ -57,17 +60,21 @@ function projectArgument(command, configuredPaths = []) {
   if (first[3] == null) return firstWordPath;
 
   const configured = configuredPaths instanceof Set ? configuredPaths : new Set(configuredPaths);
+  if (configured.size === 0) return firstWordPath;
   const possible = new Set();
   const plausible = new Set();
-  const gap = /\s+|$/g;
-  for (let cuts = 0, match = gap.exec(rest); match && cuts < PROJECT_PATH_MAX_WORDS; cuts += 1, match = gap.exec(rest)) {
-    const candidate = path.resolve(rest.slice(0, match.index));
-    if (configured.has(candidate)) {
-      possible.add(candidate);
-      const next = rest.slice(match.index + match[0].length);
-      if (next === '' || next.startsWith('-')) plausible.add(candidate);
-    }
-    if (match[0] === '') break;
+  let cuts = 0;
+  for (let index = 0; index <= rest.length; index += 1) {
+    // The path may end with whitespace of its own, so every whitespace
+    // character is a cut, not only the first one of a run.
+    if (index < rest.length && !/\s/.test(rest[index])) continue;
+    if (cuts === PROJECT_PATH_MAX_CUTS) return null;
+    cuts += 1;
+    const candidate = path.resolve(rest.slice(0, index));
+    if (!configured.has(candidate)) continue;
+    possible.add(candidate);
+    const next = rest.slice(index + 1).trimStart();
+    if (next === '' || next.startsWith('-')) plausible.add(candidate);
   }
   if (plausible.size === 1) return [...plausible][0];
   if (plausible.size > 1) return null;

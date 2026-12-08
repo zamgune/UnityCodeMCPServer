@@ -286,6 +286,22 @@ test('a project path with whitespace is not mistaken for the configured project 
     assert.deepEqual(flagLike.editors, [{ pid: 100, projectPath: null }], spelling);
   }
 
+  // A path may end with whitespace of its own. Two readings fit, so it is unknown.
+  assert.deepEqual(read('/Work/Game  -useHub', ['/Work/Game', '/Work/Game ']).editors,
+    [{ pid: 100, projectPath: null }]);
+  // A doubled separator alone changes nothing for ordinary names.
+  assert.deepEqual(read('/Work/Game  -useHub', three).editors, [{ pid: 100, projectPath: '/Work/Game' }]);
+
+  // A spelling that resolves to another configured project only far down the line.
+  const numbers = (count) => Array.from({ length: count }, (_, index) => index + 1).join(' ');
+  assert.deepEqual(read(`/Work/A -x ${numbers(63)}/../B -useHub`, ['/Work/A', '/Work/B']).editors,
+    [{ pid: 100, projectPath: null }]);
+  // Beyond the cuts that are examined nothing is guessed.
+  assert.deepEqual(read(`/Work/A -x ${numbers(400)}/../B -useHub`, ['/Work/A', '/Work/B']).editors,
+    [{ pid: 100, projectPath: null }]);
+  assert.deepEqual(read(`/Work/A -x ${numbers(400)} -useHub`, ['/Work/A', '/Work/B']).editors,
+    [{ pid: 100, projectPath: null }]);
+
   // An ordinary launch stays readable even next to flag-like project names.
   const withLogFile = read('/Work/Game -logFile /tmp/game.log -useHub',
     ['/Work/Game', '/Work/Game -logFile', '/Work/Game -logFile Backup']);
@@ -303,7 +319,7 @@ test('a project path with whitespace is not mistaken for the configured project 
 
 test('an open configured project is read as itself or as unknown, never as another configured project', () => {
   const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents/MacOS/Unity';
-  const names = ['Game', 'Game B', 'Game B Two', 'Game -Beta', 'Game -logFile', 'Game -logFile Backup'];
+  const names = ['Game', 'Game B', 'Game B Two', 'Game -Beta', 'Game -logFile', 'Game -logFile Backup', 'Game '];
   const spellings = [
     (name) => `/Work/${name}`,
     (name) => `/Work/${name}/`,
@@ -316,7 +332,7 @@ test('an open configured project is read as itself or as unknown, never as anoth
     const configuredNames = names.filter((_, index) => mask & (2 ** index));
     if (configuredNames.length > 3) continue;
     const configuredProjectPaths = configuredNames.map((name) => `/Work/${name}`);
-    const plainNames = configuredNames.every((name) => !name.includes(' -'));
+    const plainNames = configuredNames.every((name) => !name.includes(' -') && name === name.trim());
     for (const name of configuredNames) {
       for (const spell of spellings) {
         for (const tail of tails) {
@@ -326,7 +342,7 @@ test('an open configured project is read as itself or as unknown, never as anoth
           assert.equal(editors.length, 1, context);
           const expected = `/Work/${name}`;
           assert(editors[0].projectPath === expected || editors[0].projectPath === null, context);
-          // Without flag-like project names the reading is never ambiguous.
+          // Ordinary names (no " -", no outer whitespace) are never ambiguous.
           if (plainNames) assert.equal(editors[0].projectPath, expected, context);
           checked += 1;
         }
