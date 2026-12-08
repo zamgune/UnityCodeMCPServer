@@ -1520,7 +1520,7 @@ test('timed-out mutation quarantines its child and fences the project before lat
   assert.equal(events.filter((event) => event.kind === 'call-start' && event.marker === 'write-after-resolution').length, 1);
 });
 
-test('Unity main-thread timeout survives restart and globally fences heavy work until confirmed terminal', { timeout: 30_000 }, async (t) => {
+test('Unity main-thread timeout survives restart and fences only that project\'s heavy work until confirmed terminal', { timeout: 30_000 }, async (t) => {
   const harness = await createHarness();
   const clients = [];
   t.after(async () => {
@@ -1569,15 +1569,20 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
     'UNITY_MAIN_THREAD_TIMEOUT',
   );
 
-  const blockedAcrossProjects = await firstB.request('tools/call', {
-    name: 'mutate_once', arguments: { marker: 'globally-blocked-heavy' },
+  const blockedSameProject = await firstA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'project-blocked-heavy' },
   });
   assert.equal(
-    blockedAcrossProjects.result?.structuredContent?.code,
-    'GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE',
+    blockedSameProject.result?.structuredContent?.code,
+    'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE',
   );
+  // The other project's Editor is a separate process and keeps working.
+  const otherProjectHeavy = await firstB.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-during-hold' },
+  });
+  assert.equal(otherProjectHeavy.result?.isError, false);
   const readDuringHold = await firstB.request('tools/call', {
-    name: 'editor_status', arguments: { marker: 'safe-read-during-global-hold' },
+    name: 'editor_status', arguments: { marker: 'safe-read-during-project-hold' },
   });
   assert.equal(readDuringHold.result?.isError, false);
 
@@ -1604,6 +1609,17 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
   });
   assert.equal(status.result?.structuredContent?.budget?.activeHeavy, 1);
   assert.equal(status.result?.structuredContent?.budget?.heldHeavy, 1);
+  const blockedAfterRestart = await restartedA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'project-blocked-after-restart' },
+  });
+  assert.equal(
+    blockedAfterRestart.result?.structuredContent?.code,
+    'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE',
+  );
+  const otherProjectAfterRestart = await restartedB.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-after-restart' },
+  });
+  assert.equal(otherProjectAfterRestart.result?.isError, false);
 
   const unconfirmed = await restartedA.request('tools/call', {
     name: 'unity_router_operation_resolve',
@@ -1628,8 +1644,8 @@ test('Unity main-thread timeout survives restart and globally fences heavy work 
   });
   assert.equal(status.result?.structuredContent?.budget?.activeHeavy, 0);
   assert.equal(status.result?.structuredContent?.budget?.heldHeavy, 0);
-  const afterResolution = await restartedB.request('tools/call', {
-    name: 'mutate_once', arguments: { marker: 'after-global-hold-resolution' },
+  const afterResolution = await restartedA.request('tools/call', {
+    name: 'mutate_once', arguments: { marker: 'after-project-hold-resolution' },
   });
   assert.equal(afterResolution.result?.isError, false);
 });
@@ -2081,6 +2097,40 @@ test('a recovered async recompile keeps one reload generation through a late chi
     });
     return operation.result?.structuredContent?.state === 'UNKNOWN_OUTCOME';
   }, { timeoutMs: 5_000, intervalMs: 100, message: 'recovered recompile terminal fence' });
+});
+
+test('two adapters receive explicit workspace contention and then transfer ownership after end', { timeout: 30_000 }, async (t) => {
+  const harness = await createHarness();
+  const owner = new StdioMcpClient({ configPath: harness.configPath, defaultProject: 'a', env: harness.env });
+  const contender = new StdioMcpClient({ configPath: harness.configPath, defaultProject: 'b', env: harness.env });
+  t.after(async () => {
+    await Promise.allSettled([owner.close(), contender.close()]);
+    await stopBroker(harness);
+    await rm(harness.root, { recursive: true, force: true });
+  });
+  await Promise.all([owner.initialize(), contender.initialize()]);
+  const begun = await owner.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: { ttlSec: 600 },
+  });
+  const token = begun.result.structuredContent.token;
+  const blocked = await contender.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  }, { timeoutMs: 2_000 });
+  assert.equal(blocked.result.structuredContent.code, 'WORKSPACE_BUSY');
+  assert.equal(blocked.result.structuredContent.workspaces.length, 1);
+  assert.equal(JSON.stringify(blocked).includes(token), false);
+  assert.deepEqual(blocked.result.structuredContent.operations, []);
+  await owner.request('tools/call', {
+    name: 'unity_router_workspace_end', arguments: { leaseToken: token },
+  });
+  const next = await contender.request('tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  });
+  assert.notEqual(next.result.structuredContent.token, token);
+  const end = await contender.request('tools/call', {
+    name: 'unity_router_workspace_end', arguments: { leaseToken: next.result.structuredContent.token },
+  });
+  assert.equal(end.result.structuredContent.state, 'RELEASED');
 });
 
 test('workspace lease survives broker crash and only its exact adapter session may keep writing', { timeout: 30_000 }, async (t) => {

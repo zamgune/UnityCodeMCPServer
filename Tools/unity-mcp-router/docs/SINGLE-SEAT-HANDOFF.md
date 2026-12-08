@@ -46,6 +46,10 @@ machine-wide **validation turn** 하나로 직렬화하는 것이다. Editor를 
 MCP session이 직접 turn을 소유할 때의 순서다.
 
 1. `unity_router_workspace_begin({"project":"PROJECT_ALIAS","ttlSec":600})`을 호출한다.
+   다른 owner가 점유 중이면 기본값은 즉시 `WORKSPACE_BUSY`를 반환한다. `workspaces`의
+   project, owner, idleForSec, blockers와 `operations`를 확인해 실제 이유를 안내한다.
+   lease만 있다는 이유로 테스트/빌드가 실행 중이라고 말하지 않는다. `retryAfterSec` 뒤
+   재요청하거나 `waitSec` (0~300)을 명시해 제한된 시간만 queue에서 기다릴 수 있다.
 2. 반환된 `token`을 먼저 보존하고 `editorUse.state`와 `editorUse.operationId`를 검사한다.
 3. operation ID가 non-null이고 handoff가 nonterminal이면 lease TTL 전에
    `unity_router_workspace_heartbeat`를 호출하면서
@@ -56,6 +60,16 @@ MCP session이 직접 turn을 소유할 때의 순서다.
    확인한 다음 필요한 import/recompile/test/build를 실행한다.
 6. tracked async가 terminal이고 compile/import가 멈춘 뒤
    `unity_router_workspace_end({"leaseToken":"TOKEN"})`로 turn을 반납한다.
+
+점유는 실제 Unity 검증 구간에서만 유지한다. 유지 중에는 60초 이내 간격으로 heartbeat하고,
+계획·관련 없는 소스 편집·사용자 응답 대기로 돌아가기 전에 정상 end한다.
+
+broker는 30초마다, 그리고 새 점유 요청 때 방치된 turn을 점검한다. 마지막 owner tool 호출이나
+heartbeat 이후 120초가 지났고 **점유 프로젝트의 Editor가 실제로 닫혔으며** clean process audit,
+Bee 작업 없음, 실행/대기/비동기 작업 없음, handoff와 미확정 결과 없음이 모두 확인된 경우에만
+durable 점유 기록을 먼저 제거한 뒤 자리를 반환한다. 다른 프로젝트의 Editor는 닫지 않는다.
+Editor가 열린 상태의 단순 유휴 추정, TTL 만료, 연결 종료만으로는 회수하지 않는다.
+기존 token은 회수 후 무효이며 heartbeat로 되살릴 수 없으므로 새 turn을 획득한다.
 
 operation ID가 null/누락됐거나 `BLOCKED`, `CANCELLED`, `FAILED`, `UNKNOWN_OUTCOME`처럼
 `COMPLETED`가 아닌 terminal이면 validation을 시작하지 않고 원래 token으로 즉시

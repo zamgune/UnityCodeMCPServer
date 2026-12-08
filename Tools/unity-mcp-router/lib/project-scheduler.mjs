@@ -36,7 +36,7 @@ export class SchedulerBudget {
     this.maxHeavyInFlight = positiveInteger(maxHeavyInFlight, 'maxHeavyInFlight');
     this.pendingTotal = 0;
     this.activeHeavy = 0;
-    this.heavyHolds = new Set();
+    this.heavyHolds = new Map();
     this.listeners = new Set();
     this.listenerCursor = 0;
   }
@@ -58,11 +58,23 @@ export class SchedulerBudget {
     this.pendingTotal -= 1;
   }
 
-  tryStart({ heavy }) {
+  tryStart({ heavy, projectKey = null }) {
     if (!heavy) return true;
-    if (this.activeHeavy + this.heavyHolds.size >= this.maxHeavyInFlight) return false;
+    if (this.activeHeavy + this.#heavyHoldsFor(projectKey).length >= this.maxHeavyInFlight) return false;
     this.activeHeavy += 1;
     return true;
+  }
+
+  // A hold stands for a timed-out operation that may still occupy one
+  // project's Editor main thread. It keeps that project's heavy slot taken,
+  // but another project's Editor is a different process and must not be
+  // starved for as long as the first outcome stays unresolved. A hold or a
+  // caller without a project scope keeps the original machine-wide meaning.
+  #heavyHoldsFor(projectKey) {
+    return [...this.heavyHolds]
+      .filter(([, heldProjectKey]) =>
+        heldProjectKey == null || projectKey == null || heldProjectKey === projectKey)
+      .map(([operationId]) => operationId);
   }
 
   finish({ heavy }) {
@@ -90,13 +102,13 @@ export class SchedulerBudget {
     return () => this.listeners.delete(listener);
   }
 
-  holdHeavy(operationId) {
+  holdHeavy(operationId, projectKey = null) {
     if (typeof operationId !== 'string' || operationId.length === 0) {
       throw new TypeError('operationId must be a non-empty string');
     }
-    const sizeBefore = this.heavyHolds.size;
-    this.heavyHolds.add(operationId);
-    return this.heavyHolds.size !== sizeBefore;
+    if (this.heavyHolds.has(operationId)) return false;
+    this.heavyHolds.set(operationId, projectKey ?? null);
+    return true;
   }
 
   releaseHeavyHold(operationId) {
@@ -110,8 +122,9 @@ export class SchedulerBudget {
     return this.heavyHolds.has(operationId);
   }
 
-  listHeavyHolds() {
-    return [...this.heavyHolds].sort();
+  /** All holds, or with a projectKey only the holds that fence that project. */
+  listHeavyHolds(projectKey = null) {
+    return this.#heavyHoldsFor(projectKey).sort();
   }
 
   snapshot() {
@@ -387,7 +400,7 @@ export class ProjectScheduler {
       if (!queue?.length) continue;
 
       const item = queue[0];
-      if (!this.budget.tryStart({ heavy: item.heavy })) {
+      if (!this.budget.tryStart({ heavy: item.heavy, projectKey: this.projectKey })) {
         this.activeClients.push(clientId);
         continue;
       }

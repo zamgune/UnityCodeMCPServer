@@ -46,6 +46,11 @@ machine-wide validation turn described in
 ## Official command workflow
 
 1. In the same MCP session that will validate, call `unity_router_workspace_begin` for the project.
+   A busy turn now returns `WORKSPACE_BUSY` immediately, with the holder, recent activity and
+   blockers. Report that specific reason; do not claim Unity is running solely because a lease
+   exists. Retry after `retryAfterSec`, or request a bounded wait with `waitSec` (up to 300).
+   Acquire only for the actual validation segment, heartbeat at least every 60 seconds while
+   retaining it, and end before returning to planning, unrelated edits, or waiting for user input.
    In floating mode `editorUse` is null: open the exact project with `unity open <canonical path>`
    if needed and validate through `editor_status`. Under a single-seat config instead:
    Preserve the returned token before inspecting `editorUse`. Only a non-null operation ID that
@@ -78,6 +83,12 @@ machine-wide validation turn described in
 10. Stop Play Mode, re-check Console and Git state, wait for every tracked async operation and
     import/compile to become terminal, then call `unity_router_workspace_end` with the original
     token. A failed end is a retained fence, not permission to proceed.
+
+A closed project's abandoned turn can be reclaimed after 120 seconds without owner tool activity
+or heartbeat. The broker requires a fresh clean process audit proving that project's Editor is
+absent and no Bee, queued/running/tracked operation, handoff or unresolved outcome remains.
+An open Editor is never assumed idle. If a token was reclaimed, begin a new turn before validation;
+do not reuse the old token or bypass the broker.
 
 ## Package verification
 

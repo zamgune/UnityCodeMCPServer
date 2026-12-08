@@ -41,6 +41,7 @@ const TOOL_CATALOG_RECOVERY_GRACE_MS = 10_000;
 const TOOL_CATALOG_RECOVERY_POLL_MS = 200;
 const LIFECYCLE_CATALOG_PROOF_TIMEOUT_MS = 2_000;
 const UNITY_MAIN_THREAD_TIMEOUT_REASON = 'UNITY_MAIN_THREAD_TIMEOUT';
+const WORKSPACE_IDLE_MS = 120_000;
 
 function textResult(text, isError = false, structuredContent = undefined) {
   return {
@@ -329,12 +330,13 @@ export const BROKER_TOOLS = Object.freeze([
   },
   {
     name: 'unity_router_workspace_begin',
-    description: 'Acquire the machine-wide Unity validation turn and queue the matching single-seat Editor handoff.',
+    description: 'Acquire the Unity validation turn. Busy returns the owner and blockers immediately; optionally wait up to waitSec. End the turn as soon as validation finishes. Heartbeat at least every 60 seconds while retaining it.',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string' },
         ttlSec: { type: 'number', minimum: 30, maximum: 3600 },
+        waitSec: { type: 'number', minimum: 0, maximum: 300, default: 0 },
       },
       additionalProperties: false,
     },
@@ -431,6 +433,7 @@ export class BrokerCore {
     toolRefreshIntervalMs = 5_000,
     toolCatalogRecoveryGraceMs = TOOL_CATALOG_RECOVERY_GRACE_MS,
     toolCatalogRecoveryPollMs = TOOL_CATALOG_RECOVERY_POLL_MS,
+    workspaceSweepIntervalMs = 30_000,
   }) {
     this.config = config;
     this.journal = journal;
@@ -514,6 +517,14 @@ export class BrokerCore {
     this.draining = false;
     this.idleTimer = null;
     this.workspaceRecords = new Map();
+    this.workspaceUpdates = new Set();
+    this.workspaceReconciliation = null;
+    this.workspaceReleaseInFlight = false;
+    this.workspaceSweepTimer = workspaceSweepIntervalMs > 0
+      ? setInterval(() => { void this.reconcileIdleWorkspaces().catch((error) => {
+        this.logger.warn('idle workspace reconciliation failed', { message: error.message });
+      }); }, workspaceSweepIntervalMs) : null;
+    this.workspaceSweepTimer?.unref();
     for (const persisted of this.workspaceStore.list()) this.#restoreWorkspaceRecord(persisted);
     for (const operation of this.journal.list({ state: OPERATION_STATES.UNKNOWN_OUTCOME })) {
       const project = this.#projectForJournalOperation(operation);
@@ -972,6 +983,13 @@ export class BrokerCore {
         code: 'CANCELLED',
       });
     }
+
+    if (this.workspaceReleaseInFlight) {
+      return textResult('An idle workspace is being released. Retry after reconciliation.', true,
+        { code: 'WORKSPACE_RECONCILING', retryAfterSec: 1 });
+    }
+    const ownerWorkspace = this.#activeWorkspaceRecord(connection, project.key);
+    if (ownerWorkspace) ownerWorkspace.lastActivityAt = Date.now();
 
     const classification = this.recovery.classify(toolName);
     const operationId = randomUUID();
@@ -1647,6 +1665,18 @@ export class BrokerCore {
         this.toolDiscoveryInFlight.delete(project.key);
       }
     });
+    // Background refreshes after a reload have no awaiter. Observe the
+    // rejection here so a blocked or cancelled discovery is not reported as an
+    // unhandled rejection; callers that await the promise still receive it.
+    state.promise.catch((error) => {
+      if (waiter == null) {
+        this.logger.debug?.('background Unity tool discovery did not complete', {
+          project: this.projectName(project),
+          code: error?.code,
+          message: error?.message ?? String(error),
+        });
+      }
+    });
     return state.promise;
   }
 
@@ -1981,6 +2011,21 @@ export class BrokerCore {
   }
 
   async #callNativeTool(connection, clientRequestId, name, args) {
+    // Serialize lease updates with durable idle release. A heartbeat already in
+    // flight must win over reclamation; it must never resurrect a removed fence.
+    const updatesWorkspace = ['unity_router_workspace_heartbeat',
+      'unity_router_workspace_end', 'unity_router_workspace_resolve'].includes(name);
+    if (!updatesWorkspace) return this.#executeNativeTool(connection, clientRequestId, name, args);
+    if (this.workspaceUpdates.has(args.leaseToken)) {
+      return textResult('This workspace is being updated. Retry after reconciliation.', true,
+        { code: 'WORKSPACE_RECONCILING', retryAfterSec: 1 });
+    }
+    this.workspaceUpdates.add(args.leaseToken);
+    try { return await this.#executeNativeTool(connection, clientRequestId, name, args); }
+    finally { this.workspaceUpdates.delete(args.leaseToken); }
+  }
+
+  async #executeNativeTool(connection, clientRequestId, name, args) {
     if (ADMIN_TOOL_NAMES.has(name) && !connection.isAdmin) {
       return textResult(
         `Administrative capability is required for ${name}. Use the dedicated router CLI command.`,
@@ -2196,10 +2241,30 @@ export class BrokerCore {
         { force: true },
       );
       if (unsafe) return unsafe;
+      const waitSec = args.waitSec ?? 0;
+      if (!Number.isFinite(waitSec) || waitSec < 0 || waitSec > 300) {
+        return textResult('waitSec must be between 0 and 300.', true, { code: 'INVALID_WAIT_SECONDS' });
+      }
       const existing = connection.workspaceLeases.get(project.key);
-      if (existing) return textResult(JSON.stringify(existing, null, 2), false, existing);
+      if (existing && this.workspaceRecords.has(existing.token)) {
+        const record = this.workspaceRecords.get(existing.token);
+        if (this.workspaceUpdates.has(record.token)) return this.#workspaceBusyResult();
+        record.lastActivityAt = Date.now();
+        const value = this.#workspaceSnapshot(record);
+        return textResult(JSON.stringify(value, null, 2), false, value);
+      }
+      await this.reconcileIdleWorkspaces();
+      if (this.draining || this.shuttingDown || connection.closed) {
+        return textResult('Workspace acquisition stopped before grant.', true, { code: 'WORKSPACE_ACQUIRE_STOPPED' });
+      }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort('workspace lease deadline exceeded'), this.config.queue.deadlineSec * 1000);
+      let timedOut = false;
+      const timer = waitSec > 0 ? setTimeout(() => {
+        timedOut = true;
+        controller.abort('workspace lease deadline exceeded');
+      }, Math.min(waitSec, this.config.queue.deadlineSec) * 1000) : null;
+      if (waitSec === 0 && (this.leases.list({ key: 'source-refresh' }).length > 0 ||
+        this.leases.listQueued({ key: 'source-refresh' }).length > 0)) return this.#workspaceBusyResult();
       const handle = this.leases.acquire('source-refresh', {
         ownerId: connection.id,
         sessionNonce: connection.sessionNonce,
@@ -2211,6 +2276,9 @@ export class BrokerCore {
       let lease;
       try {
         lease = await handle;
+      } catch (error) {
+        if (timedOut) return this.#workspaceBusyResult();
+        throw error;
       } finally {
         clearTimeout(timer);
         connection.pendingLeaseRequests.delete(key);
@@ -2258,7 +2326,7 @@ export class BrokerCore {
         }
         durabilityError = error;
       }
-      const restored = { ...record, internalLease: lease, editorUseOperationId: null };
+      const restored = { ...record, internalLease: lease, editorUseOperationId: null, initializing: true };
       this.workspaceRecords.set(record.token, restored);
       let editorUse = null;
       try {
@@ -2281,6 +2349,7 @@ export class BrokerCore {
           mode: this.config.editorHandoff.mode,
         };
       }
+      restored.initializing = false;
       const value = { ...this.#workspaceSnapshot(restored), editorUse };
       // The adapter can reconnect with the same stable client/session while
       // the durable upsert is in flight. Attach the lease to the current
@@ -2614,10 +2683,7 @@ export class BrokerCore {
   async #singleSeatInactiveProject(project, { force = false } = {}) {
     if (this.config.license.mode !== 'single-seat') return null;
     const audit = await this.#processAudit({ force });
-    const errorFindings = Array.isArray(audit?.findings)
-      ? audit.findings.filter((finding) => finding?.severity === 'error')
-      : [];
-    if (audit?.ok !== true || errorFindings.length > 0 || !Array.isArray(audit?.editors)) {
+    if (!this.#editorIdentityIsProven(audit, project)) {
       const unavailable = audit?.findings?.some((finding) => finding.kind === 'process_audit_failed');
       return textResult(
         'Unity Editor process identity is not clean, so a project child will not be started.',
@@ -2628,8 +2694,7 @@ export class BrokerCore {
         },
       );
     }
-    const exact = audit.editors.find((editor) => editor.projectPath === project.path);
-    if (exact && audit.editors.length === 1) return null;
+    if (this.#ownEditorIsExact(audit, project)) return null;
     const active = audit.editors.length === 1 ? audit.editors[0] : null;
     return textResult(
       active
@@ -2650,6 +2715,7 @@ export class BrokerCore {
   #editorSwitchBlockers(project) {
     const blockers = [];
     if (this.draining) blockers.push('BROKER_DRAINING');
+    if (this.workspaceReleaseInFlight) blockers.push('WORKSPACE_RECONCILING');
     const budget = this.budget.snapshot();
     if (budget.pendingTotal > 0) blockers.push('BROKER_QUEUE_NOT_IDLE');
     if (this.#allDeliveryPending().length > 0) blockers.push('DELIVERY_ACK_PENDING');
@@ -2913,6 +2979,12 @@ export class BrokerCore {
   async close() {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    if (this.workspaceSweepTimer) clearInterval(this.workspaceSweepTimer);
+    this.workspaceSweepTimer = null;
+    try { await this.workspaceReconciliation; }
+    catch (error) {
+      this.logger.warn('idle workspace reconciliation failed during shutdown', { message: error.message });
+    }
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.idleTimer = null;
     if (this.toolRefreshTimer) clearInterval(this.toolRefreshTimer);
@@ -2941,7 +3013,10 @@ export class BrokerCore {
     if (!this.unknownByProject.has(projectKey)) this.unknownByProject.set(projectKey, new Set());
     this.unknownByProject.get(projectKey).add(operationId);
     if (this.journal.get(operationId)?.reasonCode === UNITY_MAIN_THREAD_TIMEOUT_REASON) {
-      this.budget.holdHeavy(operationId);
+      // Scoped to the project whose Editor timed out. Another project's Editor
+      // is a separate process; fencing it too used to stall unrelated work for
+      // as long as this outcome stayed unresolved.
+      this.budget.holdHeavy(operationId, projectKey);
     }
   }
 
@@ -3097,7 +3172,11 @@ export class BrokerCore {
       return;
     }
     if (remaining <= 0) this.leases.sweep(Date.now() + 2);
-    this.workspaceRecords.set(persisted.token, { ...persisted, internalLease });
+    // Owner tool activity is tracked in memory only, so a restart forgets how
+    // recently the owner was working. Count the restart itself as activity:
+    // no restored turn is reclaimed as idle until a full idle window has
+    // passed in this process.
+    this.workspaceRecords.set(persisted.token, { ...persisted, internalLease, lastActivityAt: Date.now() });
   }
 
   #workspaceSnapshot(record) {
@@ -3114,8 +3193,125 @@ export class BrokerCore {
       acquiredAt: record.acquiredAt,
       heartbeatAt: record.heartbeatAt,
       expiresAt: record.expiresAt,
+      lastActivityAt: Math.max(record.heartbeatAt, record.lastActivityAt ?? 0),
+      idleForSec: Math.max(0, Math.floor((Date.now() - Math.max(record.heartbeatAt, record.lastActivityAt ?? 0)) / 1000)),
+      ownerConnected: this.connections.get(record.ownerId)?.sessionNonce === record.sessionNonce,
+      owner: this.connections.get(record.ownerId)?.clientInfo?.name ?? null,
+      autoRelease: 'after_120s_inactive_and_editor_absent_and_operations_terminal',
+      blockers: this.#workspaceBlockerSummary(record),
       editorUse,
     };
+  }
+
+  #workspaceBlockerSummary(record) {
+    const blockers = [];
+    if (Date.now() - Math.max(record.heartbeatAt, record.lastActivityAt ?? 0) < WORKSPACE_IDLE_MS) {
+      blockers.push('OWNER_RECENT_ACTIVITY');
+    }
+    if (record.initializing || this.workspaceUpdates.has(record.token)) blockers.push('WORKSPACE_UPDATE_IN_PROGRESS');
+    if (this.editorLifecycle.activeStatus?.()) blockers.push('EDITOR_HANDOFF_ACTIVE');
+    if (this.asyncByProject.size || this.pendingByOperation.size || this.budget.snapshot().activeHeavy) {
+      blockers.push('UNITY_OPERATION_ACTIVE');
+    }
+    if (this.recoveryFaults.size || this.journal.list({ state: OPERATION_STATES.UNKNOWN_OUTCOME }).length) {
+      blockers.push('UNRESOLVED_OUTCOME');
+    }
+    const audit = this.auditCache?.value;
+    const project = this.config.projects.find((entry) => entry.key === record.projectKey);
+    if (audit?.ok !== true || !Array.isArray(audit.editors) || !Array.isArray(audit.beeBackends)) {
+      blockers.push('PROCESS_PROOF_UNAVAILABLE');
+    } else {
+      if (audit.editors.some((editor) => editor.projectPath === project?.path)) blockers.push('OWNER_EDITOR_OPEN');
+      if (this.#batchRunMayUseProject(audit, project)) blockers.push('OWNER_BATCHMODE_ACTIVE');
+      if (audit.beeBackends.length > 0) blockers.push('BEE_PROCESS_ACTIVE');
+    }
+    return blockers;
+  }
+
+  // A batchmode run is not a routable Editor, but one that has this project
+  // open is still live Unity work on it, so its validation turn is not
+  // provably idle. Only a run on another configured canonical project is
+  // known to be elsewhere: an unknown path, or an absolute path that is not a
+  // configured project, may be a relative path or symlink alias of this one.
+  #batchRunMayUseProject(audit, project) {
+    return Array.isArray(audit?.batchProcesses) && audit.batchProcesses.some((batch) =>
+      batch.projectPath === project?.path
+      || !this.config.projects.some((entry) => entry.path === batch.projectPath));
+  }
+
+  #workspaceBusyResult() {
+    const workspaces = [...this.workspaceRecords.values()].map((record) => {
+      const { token, ...value } = this.#workspaceSnapshot(record);
+      return value;
+    });
+    const operations = [...this.pendingByOperation.values()].map((operation) => ({
+      operationId: operation.operationId, project: operation.projectName,
+      tool: operation.toolName, state: operation.state,
+    }));
+    return textResult(
+      `Unity validation turn is held by ${workspaces.map((w) => w.project).join(', ') || 'an active Unity operation'}. ` +
+      'Inspect workspaces and operations below; do not assume a test is running. The owner should end its turn ' +
+      'when validation finishes. Retry workspace_begin after retryAfterSec, or use waitSec for a bounded wait.',
+      true,
+      { code: 'WORKSPACE_BUSY', retryAfterSec: 10, workspaces, operations,
+        unknownOutcomes: this.journal.list({ state: OPERATION_STATES.UNKNOWN_OUTCOME })
+          .map((operation) => ({ operationId: operation.operationId, project: operation.project, method: operation.method })),
+        editorUse: this.editorLifecycle.activeStatus?.() ?? null },
+    );
+  }
+
+  #workspaceReclaimBlocker(record) {
+    if (this.draining || this.shuttingDown || record.initializing || this.workspaceUpdates.has(record.token)) return true;
+    if (this.workspaceRecords.get(record.token) !== record) return true;
+    if (Date.now() - Math.max(record.heartbeatAt, record.lastActivityAt ?? 0) < WORKSPACE_IDLE_MS) return true;
+    if (this.editorLifecycle.activeStatus?.() || this.asyncByProject.size || this.pendingByOperation.size ||
+      this.recoveryFaults.size || this.budget.snapshot().pendingTotal || this.budget.snapshot().activeHeavy) return true;
+    if (this.journal.list().some((operation) => ['RECEIVED', 'QUEUED', 'DISPATCHING', 'DELIVERING',
+      'RUNNING', 'UNKNOWN_OUTCOME'].includes(operation.state))) return true;
+    return this.leases.list().some((lease) => lease.token !== record.internalLease?.token);
+  }
+
+  reconcileIdleWorkspaces() {
+    if (this.workspaceReconciliation) return this.workspaceReconciliation;
+    const run = async () => {
+      for (const record of this.workspaceRecords.values()) {
+        if (this.#workspaceReclaimBlocker(record)) continue;
+        const project = this.config.projects.find((entry) => entry.key === record.projectKey);
+        if (!project) continue;
+        // TTL/disconnect/zero queue alone do not prove that Unity has stopped.
+        // A live Editor is deliberately never inferred idle by this recovery.
+        const audit = await this.#processAudit({ force: true });
+        if (audit?.ok !== true || !Array.isArray(audit.editors) ||
+          !Array.isArray(audit.beeBackends) || audit.beeBackends.length > 0 ||
+          audit.editors.some((editor) => editor.projectPath === project.path) ||
+          this.#batchRunMayUseProject(audit, project) ||
+          this.#workspaceReclaimBlocker(record)) continue;
+        this.workspaceUpdates.add(record.token);
+        this.workspaceReleaseInFlight = true;
+        try {
+          // Durable removal precedes capacity release, just like explicit end.
+          await this.workspaceStore.remove(record.token);
+          this.workspaceRecords.delete(record.token);
+          for (const connection of this.connections.values()) {
+            if (connection.workspaceLeases.get(record.projectKey)?.token === record.token) {
+              connection.workspaceLeases.delete(record.projectKey);
+            }
+          }
+          this.leases.release(record.internalLease, { ownerId: record.ownerId, sessionNonce: record.sessionNonce });
+          this.logger.info('idle workspace released after Editor absence proof', {
+            project: record.projectName, token: record.token, heartbeatAt: record.heartbeatAt,
+          });
+        } catch (error) {
+          if (error.committed) this.#workspaceDurabilityFailure(error, this.#workspaceSnapshot(record));
+          throw error;
+        } finally {
+          this.workspaceUpdates.delete(record.token);
+          this.workspaceReleaseInFlight = false;
+        }
+      }
+    };
+    this.workspaceReconciliation = run().finally(() => { this.workspaceReconciliation = null; });
+    return this.workspaceReconciliation;
   }
 
   #publicLeases() {
@@ -3498,6 +3694,7 @@ export class BrokerCore {
             message: error?.message ?? String(error),
           }]),
           editors: Object.freeze([]),
+          batchProcesses: Object.freeze([]),
           beeBackends: Object.freeze([]),
         });
       }
@@ -3514,16 +3711,55 @@ export class BrokerCore {
     return trackedPromise;
   }
 
+  #ownEditorIsExact(audit, project) {
+    return Array.isArray(audit?.editors)
+      && audit.editors.filter((editor) => editor.projectPath === project.path).length === 1;
+  }
+
+  // Seat-overflow and unknown/unconfigured-Editor findings describe *other*
+  // Unity instances: a batchmode build, or an Editor of a project this router
+  // does not manage. Unity refuses to open one project twice, so when exactly
+  // one Editor runs with this project's canonical path, those instances are
+  // provably elsewhere and this project's own Editor stays unambiguous.
+  // Blocking it would only stall work that is already safely in progress; the
+  // finding still fails status/doctor and still blocks every project without
+  // an open Editor as well as all Editor handoffs. An overflow among Editors
+  // the router does route to remains a licence-capacity decision and blocks
+  // everyone, exactly as before.
+  #findingConcernsOnlyOtherInstances(finding, audit, project) {
+    if (!this.#ownEditorIsExact(audit, project)) return false;
+    if (finding?.kind === 'editor_project_unknown' || finding?.kind === 'unconfigured_editor') {
+      return true;
+    }
+    if (finding?.kind === 'editor_seat_limit_exceeded') {
+      return Number.isSafeInteger(finding.routableEditorCount)
+        && finding.routableEditorCount <= this.config.license.maxConcurrentEditors;
+    }
+    return false;
+  }
+
+  #editorIdentityIsProven(audit, project) {
+    if (!Array.isArray(audit?.editors)) return false;
+    const errorFindings = Array.isArray(audit.findings)
+      ? audit.findings.filter((finding) => finding?.severity === 'error')
+      : [];
+    // An audit that reports failure without saying why proves nothing.
+    if (audit.ok !== true && errorFindings.length === 0) return false;
+    return errorFindings.every((finding) =>
+      this.#findingConcernsOnlyOtherInstances(finding, audit, project));
+  }
+
   async #systemSafetyViolation(project, classification, {
     force = false,
     requireExactActiveEditor = false,
   } = {}) {
-    const heavyHolds = this.budget.listHeavyHolds();
+    const heavyHolds = this.budget.listHeavyHolds(project.key);
     if (classification.heavy && heavyHolds.length > 0) {
       return textResult(
-        'Unity heavy work is globally fenced because a timed-out main-thread operation may still be running.',
+        `Heavy Unity work for project "${this.projectName(project)}" is fenced because a timed-out ` +
+          'main-thread operation may still be running in its Editor. Other projects are not affected.',
         true,
-        { code: 'GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE', operationIds: heavyHolds },
+        { code: 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE', operationIds: heavyHolds },
       );
     }
     if (this.config.broker.processAuditEnforcement === 'report-only' && !requireExactActiveEditor) {
@@ -3534,12 +3770,12 @@ export class BrokerCore {
       if (this.config.broker.processAuditEnforcement === 'report-only') return false;
       if (finding.severity !== 'error') return false;
       if (finding.kind === 'process_audit_failed') return true;
+      if (finding.kind === 'duplicate_broker') return true;
       if (
-        finding.kind === 'duplicate_broker'
-        || finding.kind === 'editor_seat_limit_exceeded'
+        finding.kind === 'editor_seat_limit_exceeded'
         || finding.kind === 'editor_project_unknown'
         || finding.kind === 'unconfigured_editor'
-      ) return true;
+      ) return !this.#findingConcernsOnlyOtherInstances(finding, audit, project);
       if (finding.kind === 'duplicate_project_editor') return finding.projectPath === project.path;
       if (finding.kind === 'direct_unmanaged_unity_mcp') {
         return classification.mutation || finding.projectPath == null || finding.projectPath === project.path;
@@ -3559,15 +3795,14 @@ export class BrokerCore {
       );
     }
     if (requireExactActiveEditor && this.config.license.mode === 'single-seat') {
-      if (audit?.ok !== true || !Array.isArray(audit.editors)) {
+      if (!this.#editorIdentityIsProven(audit, project)) {
         return textResult(
           'Unity Editor process identity is not clean at mutation dispatch.',
           true,
           { code: 'EDITOR_PROCESS_AUDIT_UNSAFE', findings: audit?.findings ?? [] },
         );
       }
-      const exact = audit.editors.find((editor) => editor.projectPath === project.path);
-      if (!exact || audit.editors.length !== 1) {
+      if (!this.#ownEditorIsExact(audit, project)) {
         return textResult(
           `The exact single-seat Unity Editor for "${project.path}" is no longer active.`,
           true,

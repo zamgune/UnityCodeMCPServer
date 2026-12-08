@@ -342,6 +342,20 @@ entitlement 확인 뒤에만 candidate config를 다음처럼 새 versioned depl
 - lease TTL 만료는 capacity를 다른 agent에 자동 양도하지 않는다. `orphaned`로 남아 fail-closed 한다.
 - workspace lease는 durable file에 기록돼 broker restart 뒤 복구된다. 같은 client/session만 heartbeat/end할 수 있다.
 
+`workspace_begin`의 기본 busy 동작은 즉시 `WORKSPACE_BUSY` 진단을 반환하는 것이다.
+명시적 `waitSec` (0~300)만 queue 대기를 사용하며 deadline에도 동일한 구조화 진단을 반환한다.
+CLI guard는 30초를 요청한다. owner는 60초 이내 간격으로 heartbeat하고 실제 검증이 끝나면
+즉시 end해야 한다. 채팅이 열려 있다는 이유로 turn을 유지하지 않는다.
+
+workspace에 한해 120초 이상 owner tool 호출/heartbeat가 없고 fresh process audit가 exact
+Editor 부재, Bee 작업 없음과 안전한 process 상태를 증명하면 자동 회수를 시도한다. 모든
+pending/tracked/journal 작업, handoff, recovery/UNKNOWN_OUTCOME fence, 다른 global lease가
+없어야 한다. heartbeat/end와 durable removal은 경합하지 않으며, 삭제 기록이 먼저 확정된 후
+capacity를 돌려준다. write 실패는 점유 유지, rename 후 durability 불확실성은 drain이다.
+30초 sweep 및 새 begin 요청에서 검사하며, 열린 Editor는 자동 유휴 판정하지 않는다.
+owner 활동 시각은 broker 메모리에만 있으므로 broker 재시작은 그 자체를 활동으로 보고, 재시작 후
+120초가 지나기 전에는 복구된 turn을 회수하지 않는다.
+
 validation 시작 전:
 
 1. source 편집의 repository ownership과 dirty fingerprint를 기록한다.
@@ -377,9 +391,12 @@ validation 시작 전:
 - raw `unity mcp`, source-tree/legacy adapter, duplicate broker를 정상 종료하고 해당 client config를 stable adapter로 바꾼다.
 - 동일 project Editor가 둘이면 하나를 닫는다.
 - `orphaned_bee_backend`이면 Unity를 다시 열지 말고 finding의 PID가 실제로 남은 고아 프로세스인지 먼저 확인한 뒤 정상 종료한다. Router는 PID를 자동 종료하지 않는다.
-- `bee_backend_multiple_editor_sessions`이면 각 `editorPids`의 Editor 작업이 끝났는지 확인하고 한 세션만 남긴다. 한 Editor 아래 여러 Bee PID는 정상이며 finding을 만들지 않는다.
-- `unconfigured_editor` 또는 `editor_project_unknown`이면 Editor를 정상 종료하고 config identity를 확인한 뒤 validation turn으로 exact canonical path handoff를 다시 요청한다. symlink 표기는 floating 2-seat에서도 허용하지 않는다.
-- seat overflow면 entitlement를 확인하기 전 Editor 수를 줄인다.
+- `bee_backend_multiple_editor_sessions`이면 각 `editorPids`의 Editor 작업이 끝났는지 확인하고 한 세션만 남긴다. 한 Editor 아래 여러 Bee PID는 정상이며 finding을 만들지 않는다. batchmode 실행의 Bee도 하나의 compile 세션으로 세므로, Editor와 batchmode 실행이 동시에 compile하면 이 finding이 나온다.
+- `unconfigured_editor` 또는 `editor_project_unknown`이면 Editor를 정상 종료하고 config identity를 확인한 뒤 validation turn으로 exact canonical path handoff를 다시 요청한다. symlink 표기는 floating 2-seat에서도 허용하지 않는다. `-projectPath .` 같은 상대 경로는 broker가 대상 process의 작업 폴더를 알 수 없으므로 `editor_project_unknown`으로 보고하며 finding의 `projectPathArgument`에 원문이 남는다.
+- seat overflow면 entitlement를 확인하기 전 Editor 수를 줄인다. `Unity -batchmode` 실행도 Unity instance로 세며 status의 `processAudit.batchProcesses`와 `batchmode_unity_process` finding에 따로 표시한다. batchmode 실행은 routable Editor가 아니므로 `editors`에는 넣지 않는다.
+- `ps`는 인자의 따옴표를 보존하지 않는다. 그래서 `-projectPath` 뒤 글자를 공백 위치마다 잘라 본 후보 중, 뒤에 `-`로 시작하는 단어가 오거나 줄이 끝나는 등록 path가 정확히 하나일 때만 그 프로젝트로 읽는다. 둘 이상 맞으면(예: `Game`과 `Game -Beta`를 함께 등록) `editor_project_unknown`으로 처리한다. 등록되지 않은 공백 path는 첫 단어까지만 읽힌다. project path에는 공백을 쓰지 않는 편이 안전하다.
+- 위 세 finding(`editor_seat_limit_exceeded`, `unconfigured_editor`, `editor_project_unknown`)은 다른 Unity instance에 관한 것이다. 대상 프로젝트의 canonical path로 열린 Editor가 정확히 하나이고 router가 라우팅하는 Editor 수(`routableEditorCount`)가 `maxConcurrentEditors` 이내면 그 프로젝트의 dispatch는 계속된다. Editor가 열려 있지 않은 프로젝트, Editor handoff와 doctor는 finding이 사라질 때까지 계속 실패한다. routable Editor끼리의 seat overflow는 종전대로 모든 프로젝트를 막는다.
+- batchmode Unity가 실행 중이면 Editor handoff는 `BATCHMODE_UNITY_PROCESS_ACTIVE`로 차단된다. 실행이 끝난 뒤 다시 요청한다.
 - `processAuditEnforcement=report-only`로 우회해 운영하지 않는다.
 
 ### `PROJECT_ACCESS_DENIED`, `PROJECT_ACCESS_PROBE_TIMEOUT`, `PROJECT_VOLUME_UNAVAILABLE`, `PROJECT_IDENTITY_MISMATCH`
@@ -388,6 +405,7 @@ validation 시작 전:
 - `/Volumes/...` timeout은 TCC 거부로 확정할 수 없으므로 먼저 볼륨 mount/응답성을 확인한다. 그 다음 macOS `시스템 설정 > 개인정보 보호 및 보안 > 파일 및 폴더`에서 해당 Node의 이동식 볼륨 접근을 허용한다.
 - Node SHA 또는 managed runtime 경로가 바뀌면 기존 승인을 재사용한다고 가정하지 않는다. 새 경로를 승인한 뒤 `unity-mcp-router-admin doctor --timeout-sec 10`을 다시 실행한다.
 - `PROJECT_IDENTITY_MISMATCH`이면 경로가 존재한다는 이유로 승인하지 않는다. 현재 mount와 checkout이 의도한 대상인지 확인한 뒤 source config에서 installer를 다시 실행해 새 immutable identity를 만들어야 한다.
+- macOS는 volume을 mount할 때마다 device 번호(`st_dev`)를 새로 붙인다. 외장 volume을 다시 연결하거나 재부팅한 뒤 device 번호만 바뀌고 같은 경로의 inode가 그대로면 같은 프로젝트로 인정하며 mismatch가 아니다. 이때 access 결과의 `details.deviceRenumbered`와 broker log에 예전/현재 device 번호가 남는다. inode가 다르면 종전대로 `PROJECT_IDENTITY_MISMATCH`다. installer와 rollback의 identity 검사는 바뀌지 않았다.
 - 등록 프로젝트가 8개를 초과하면 doctor는 최대 8개씩 나누어 전체 경로를 검사한다. timeout helper의 격리 및 전역 동시 실행 한도는 유지한다.
 - access gate 실패 전에는 Unity child나 mutation이 dispatch되지 않는다. 같은 mutation을 수동 재전송하기 전에 status에서 `UNKNOWN_OUTCOME`가 없음을 확인한다.
 - timeout을 60초 이상으로 늘리는 것은 해결책이 아니다. 3초 helper가 종료되지 않으면 broker는 helper만 `SIGKILL`하고 fail-fast한다.
@@ -409,8 +427,8 @@ validation 시작 전:
    ```
 
 3. project filesystem, Unity Console, Editor/Pipeline status와 실제 side effect를 독립 확인한다.
-   - `reasonCode=UNITY_MAIN_THREAD_TIMEOUT`이면 Unity가 응답 timeout 뒤에도 import/test/build를 계속할 수 있다. 해당 process와 산출물의 terminal 상태를 확인할 때까지 다른 프로젝트의 heavy 작업도 시작하지 않는다.
-   - 이 상태는 `status.budget.heldHeavy > 0`과 `GLOBAL_HEAVY_UNKNOWN_OUTCOME_FENCE`로 보이며 broker 재시작으로 사라지지 않는다. 상태 조회 같은 safe read만 허용된다.
+   - `reasonCode=UNITY_MAIN_THREAD_TIMEOUT`이면 Unity가 응답 timeout 뒤에도 import/test/build를 계속할 수 있다. 해당 process와 산출물의 terminal 상태를 확인할 때까지 그 프로젝트의 heavy 작업은 시작되지 않는다. 다른 프로젝트의 Editor는 막지 않는다.
+   - 이 상태는 `status.budget.heldHeavy > 0`과 그 프로젝트의 `PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE`로 보이며 broker 재시작으로 사라지지 않는다. 그 프로젝트에서는 상태 조회 같은 safe read만 허용된다.
 4. 완료가 확인된 경우에만 stable wrapper로 resolve한다. 완료를 입증할 수 없으면 fence를 유지하고 추가 조사한다.
 
    ```sh

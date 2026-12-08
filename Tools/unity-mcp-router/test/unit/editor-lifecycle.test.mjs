@@ -236,6 +236,26 @@ test('missing process-audit Editor identity blocks Editor open', async (t) => {
   assert.deepEqual(blocked.blockers, ['PROCESS_AUDIT_UNSAFE']);
 });
 
+test('a running batchmode Unity blocks Editor open even when the audit is otherwise clean', async (t) => {
+  let openCount = 0;
+  const { lifecycle } = await fixture(t, {
+    processAudit: async () => ({
+      ok: true,
+      findings: [{ severity: 'warning', kind: 'batchmode_unity_process', pid: 900, projectPath: null }],
+      editors: [],
+      batchProcesses: [{ pid: 900, projectPath: null, projectPathArgument: '.' }],
+      beeBackends: [],
+    }),
+    openProject: async () => { openCount += 1; },
+  });
+
+  const queued = await lifecycle.ensureProject(PROJECT_B);
+  const blocked = await waitForState(lifecycle, queued.operationId, EDITOR_HANDOFF_STATES.BLOCKED);
+
+  assert.equal(openCount, 0);
+  assert.deepEqual(blocked.blockers, ['BATCHMODE_UNITY_PROCESS_ACTIVE']);
+});
+
 test('Hub path mismatch blocks before the Editor open side effect is journaled', async (t) => {
   let openCount = 0;
   const { lifecycle, journal } = await fixture(t, {

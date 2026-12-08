@@ -815,6 +815,11 @@ function assertExactSingleEditor(audit, expectedProjectPath, label, expectedPid 
   if (audit?.ok !== true || !Array.isArray(audit?.editors) || audit.editors.length !== 1) {
     throw new SoakPolicyError(`${label} must report exactly one healthy Editor`, 'EDITOR_COUNT_DRIFT');
   }
+  // Batchmode runs are reported apart from routable Editors, but a soak still
+  // requires that no other Unity instance is working on this machine.
+  if (Array.isArray(audit.batchProcesses) && audit.batchProcesses.length > 0) {
+    throw new SoakPolicyError(`${label} must not report a batchmode Unity run`, 'EDITOR_COUNT_DRIFT');
+  }
   const editor = audit.editors[0];
   if (!Number.isSafeInteger(editor?.pid) || editor.projectPath !== expectedProjectPath) {
     throw new SoakPolicyError(`${label} Editor identity drifted`, 'EDITOR_IDENTITY_DRIFT');

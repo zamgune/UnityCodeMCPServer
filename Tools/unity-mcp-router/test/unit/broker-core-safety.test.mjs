@@ -15,6 +15,246 @@ import {
 import { normalizeConfig } from '../../lib/config.mjs';
 import { readRouterOperationMeta } from '../../lib/mcp-protocol.mjs';
 import { OperationJournal } from '../../lib/operation-journal.mjs';
+import { WorkspaceLeaseStore } from '../../lib/workspace-lease-store.mjs';
+
+async function idleWorkspaceFixture(t) {
+  const harness = await fixture(t, { projects: ['A', 'B'] });
+  const journal = await OperationJournal.open(harness.config.broker.journalFile);
+  const workspaceStore = await WorkspaceLeaseStore.open(harness.config.broker.workspaceLeaseFile);
+  let audit = { ok: true, findings: [], editors: [], beeBackends: [] };
+  const core = new BrokerCore({ config: harness.config, journal, workspaceStore,
+    processAuditor: async () => audit, toolRefreshIntervalMs: 0, workspaceSweepIntervalMs: 0 });
+  t.after(() => core.close());
+  const owner = attach(core, 'A', { clientId: 'idle-owner' });
+  const contender = attach(core, 'B', { clientId: 'idle-contender' });
+  for (const client of [owner, contender]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: client.clientId, version: '1' },
+    });
+  }
+  const begin = await owner.request(2, 'tools/call', {
+    name: 'unity_router_workspace_begin', arguments: { ttlSec: 3600 },
+  });
+  const token = begin.result.structuredContent.token;
+  const record = core.workspaceRecords.get(token);
+  return { ...harness, core, owner, contender, token, record, journal, workspaceStore,
+    setAudit(value) { audit = value; },
+    age() { record.heartbeatAt = Date.now() - 180_000; record.lastActivityAt = record.heartbeatAt; },
+  };
+}
+
+test('busy workspace responds immediately with holder and activity, without exposing the lease token', async (t) => {
+  const { core, contender, token } = await idleWorkspaceFixture(t);
+  const result = await contender.request(2, 'tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  });
+  assert.equal(result.result.structuredContent.code, 'WORKSPACE_BUSY');
+  assert.equal(result.result.structuredContent.workspaces[0].project, 'A');
+  assert.equal(result.result.structuredContent.workspaces[0].owner, 'idle-owner');
+  assert.equal(result.result.structuredContent.workspaces[0].ownerConnected, true);
+  assert.equal(JSON.stringify(result).includes(token), false);
+  assert.equal(core.leases.listQueued({ key: 'source-refresh' }).length, 0);
+});
+
+test('idle closed-project lease is durably reclaimed before another project receives the turn', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  h.setAudit({ ok: true, findings: [], beeBackends: [],
+    editors: [{ pid: 123, projectPath: h.config.projects[1].path }] });
+  const result = await h.contender.request(2, 'tools/call', {
+    name: 'unity_router_workspace_begin', arguments: {},
+  });
+  const next = result.result.structuredContent;
+  assert.equal(next.project, 'B');
+  assert.notEqual(next.token, h.token);
+  assert.equal(h.core.workspaceRecords.has(h.token), false);
+  assert.equal(h.workspaceStore.get(h.token), null);
+  assert.equal(h.core.connections.get(h.owner.clientId).workspaceLeases.size, 0);
+  assert.deepEqual(JSON.parse(await readFile(h.config.broker.workspaceLeaseFile, 'utf8')).leases.map((l) => l.token), [next.token]);
+  const stale = await h.owner.request(3, 'tools/call', {
+    name: 'unity_router_workspace_heartbeat', arguments: { leaseToken: h.token },
+  });
+  assert.match(stale.error.message, /Unknown workspace lease/);
+});
+
+test('idle reconciliation never releases a lease with an open Editor or incomplete process proof', async (t) => {
+  const cases = [
+    ['Editor still open', (h) => ({ ok: true, findings: [], beeBackends: [], editors: [{ pid: 12, projectPath: h.config.projects[0].path }] })],
+    ['audit failed', () => ({ ok: false, findings: [], beeBackends: [], editors: [] })],
+    ['missing Editor list', () => ({ ok: true, findings: [], beeBackends: [] })],
+    ['missing Bee list', () => ({ ok: true, findings: [], editors: [] })],
+    ['Bee still active', () => ({ ok: true, findings: [], editors: [], beeBackends: [{ pid: 5 }] })],
+    ['batchmode run on the owner project', (h) => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 13, projectPath: h.config.projects[0].path }] })],
+    ['batchmode run on an unknown project', () => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 14, projectPath: null, projectPathArgument: '.' }] })],
+    ['batchmode run on a possible alias of the owner project', () => ({ ok: true, findings: [], editors: [], beeBackends: [],
+      batchProcesses: [{ pid: 15, projectPath: '/AliasToOwnerProject' }] })],
+  ];
+  for (const [name, audit] of cases) await t.test(name, async (t) => {
+    const h = await idleWorkspaceFixture(t);
+    h.age();
+    h.record.expiresAt = Date.now() - 1;
+    h.core.detach(h.owner.clientId);
+    h.setAudit(audit(h));
+    await h.core.reconcileIdleWorkspaces();
+    assert.equal(h.core.workspaceRecords.has(h.token), true);
+    assert.notEqual(h.workspaceStore.get(h.token), null);
+  });
+});
+
+test('idle reconciliation preserves active and uncertain work even with no Editor process', async (t) => {
+  const cases = [
+    ['pending dispatch', (h) => h.core.pendingByOperation.set('pending', { state: 'DISPATCHING' }), (h) => h.core.pendingByOperation.clear()],
+    ['recovery fault', (h) => h.core.recoveryFaults.set('fault', {}), (h) => h.core.recoveryFaults.clear()],
+    ['handoff active', (h) => { h.core.editorLifecycle.activeStatus = () => ({ state: 'WAITING_MANUAL_CLOSE' }); }],
+    ['unknown outcome', async (h) => {
+      await h.journal.recordReceived({ operationId: 'unknown', project: 'A', projectKey: h.record.projectKey, method: 'eval', payload: {} });
+      await h.journal.markQueued('unknown');
+      await h.journal.markDispatching('unknown');
+      await h.journal.markUnknownOutcome('unknown', 'RESPONSE_LOST');
+    }],
+    ['tracked async', (h) => h.core.asyncByProject.set(h.record.projectKey, { timer: null }), (h) => h.core.asyncByProject.clear()],
+    ['heavy hold', (h) => h.core.budget.holdHeavy('unknown-heavy'), (h) => h.core.budget.releaseHeavyHold('unknown-heavy')],
+  ];
+  for (const [name, block, cleanup] of cases) await t.test(name, async (t) => {
+    const h = await idleWorkspaceFixture(t);
+    h.age();
+    await block(h);
+    await h.core.reconcileIdleWorkspaces();
+    assert.equal(h.core.workspaceRecords.has(h.token), true);
+    assert.notEqual(h.workspaceStore.get(h.token), null);
+    cleanup?.(h);
+  });
+});
+
+test('owner activity during the process audit defeats idle reclamation', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  h.core.processAuditor = async () => {
+    h.record.lastActivityAt = Date.now();
+    return { ok: true, findings: [], editors: [], beeBackends: [] };
+  };
+  await h.core.reconcileIdleWorkspaces();
+  assert.equal(h.core.workspaceRecords.has(h.token), true);
+});
+
+test('in-flight heartbeat cannot be reclaimed or resurrect a released workspace', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  let unblock;
+  let entered;
+  const gate = new Promise((resolve) => { unblock = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  h.core.processAuditor = async () => {
+    entered();
+    await gate;
+    return { ok: true, findings: [], editors: [], beeBackends: [] };
+  };
+  const heartbeat = h.owner.request(3, 'tools/call', {
+    name: 'unity_router_workspace_heartbeat', arguments: { leaseToken: h.token },
+  });
+  await started;
+  await h.core.reconcileIdleWorkspaces();
+  unblock();
+  assert.equal((await heartbeat).result.structuredContent.token, h.token);
+  assert.equal(h.core.workspaceRecords.has(h.token), true);
+});
+
+test('durable reclamation serializes concurrent contenders and rejects a racing heartbeat', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  let unblock;
+  let entered;
+  const gate = new Promise((resolve) => { unblock = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  const remove = h.workspaceStore.remove.bind(h.workspaceStore);
+  let removes = 0;
+  h.workspaceStore.remove = async (token) => { removes++; entered(); await gate; return remove(token); };
+  const first = h.core.reconcileIdleWorkspaces();
+  await started;
+  const second = h.core.reconcileIdleWorkspaces();
+  const heartbeat = await h.owner.request(3, 'tools/call', {
+    name: 'unity_router_workspace_heartbeat', arguments: { leaseToken: h.token },
+  });
+  assert.equal(heartbeat.result.structuredContent.code, 'WORKSPACE_RECONCILING');
+  unblock();
+  await Promise.all([first, second]);
+  assert.equal(removes, 1);
+  assert.equal(h.core.workspaceRecords.size, 0);
+  assert.equal(h.core.leases.list({ key: 'source-refresh' }).length, 0);
+});
+
+test('durable removal failure retains capacity, and uncertain durability drains the broker', async (t) => {
+  for (const committed of [false, true]) await t.test(`committed=${committed}`, async (t) => {
+    const h = await idleWorkspaceFixture(t);
+    h.age();
+    h.workspaceStore.remove = async () => {
+      throw Object.assign(new Error('test persistence failure'), { committed });
+    };
+    await assert.rejects(h.core.reconcileIdleWorkspaces(), /test persistence failure/);
+    assert.equal(h.core.workspaceRecords.has(h.token), true);
+    assert.equal(h.core.leases.list({ key: 'source-refresh' }).length, 1);
+    assert.equal(h.core.draining, committed);
+  });
+});
+
+test('explicit workspace wait has a bounded structured busy result and cancels its queue entry', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  const result = await h.contender.request(2, 'tools/call', {
+    name: 'unity_router_workspace_begin', arguments: { waitSec: 0.01 },
+  });
+  assert.equal(result.result.structuredContent.code, 'WORKSPACE_BUSY');
+  assert.equal(h.core.leases.listQueued({ key: 'source-refresh' }).length, 0);
+});
+
+test('persisted stale lease can be reconciled after restart only with fresh Editor absence proof', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  await h.workspaceStore.upsert(h.record);
+  await h.core.close();
+  const restored = new BrokerCore({
+    config: h.config,
+    journal: await OperationJournal.open(h.config.broker.journalFile),
+    workspaceStore: await WorkspaceLeaseStore.open(h.config.broker.workspaceLeaseFile),
+    processAuditor: async () => ({ ok: true, findings: [], editors: [], beeBackends: [] }),
+    toolRefreshIntervalMs: 0, workspaceSweepIntervalMs: 0,
+  });
+  t.after(() => restored.close());
+  assert.equal(restored.workspaceRecords.has(h.token), true);
+  // Owner activity is not persisted, so the restart itself counts as activity:
+  // a stale heartbeat alone must not let the turn go right after a restart.
+  await restored.reconcileIdleWorkspaces();
+  assert.equal(restored.workspaceRecords.has(h.token), true);
+  assert.equal(restored.workspaceStore.list().length, 1);
+  assert.equal(restored.leases.list().length, 1);
+  // Once a full idle window has passed in the restarted broker, it is reclaimed.
+  restored.workspaceRecords.get(h.token).lastActivityAt = Date.now() - 180_000;
+  await restored.reconcileIdleWorkspaces();
+  assert.equal(restored.workspaceRecords.size, 0);
+  assert.equal(restored.workspaceStore.list().length, 0);
+  assert.equal(restored.leases.list().length, 0);
+});
+
+test('shutdown still closes resources when an in-flight idle release fails', async (t) => {
+  const h = await idleWorkspaceFixture(t);
+  h.age();
+  let unblock;
+  let entered;
+  const gate = new Promise((resolve) => { unblock = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  h.workspaceStore.remove = async () => { entered(); await gate; throw new Error('disk failure during shutdown'); };
+  const reconciliation = h.core.reconcileIdleWorkspaces();
+  const rejected = assert.rejects(reconciliation, /disk failure during shutdown/);
+  await started;
+  const shutdown = h.core.close();
+  unblock();
+  await Promise.all([rejected, shutdown]);
+  assert.equal(h.core.idleTimer, null);
+  assert.equal(h.core.toolRefreshTimer, null);
+  assert.equal(h.core.workspaceSweepTimer, null);
+  assert.notEqual(h.workspaceStore.get(h.token), null);
+});
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const FAKE_UNITY = path.join(ROOT, 'test/fixtures/fake-unity.mjs');
@@ -828,7 +1068,7 @@ test('workspace begin keeps its lease when Editor handoff setup throws until the
   assert.equal(core.leases.list({ key: 'source-refresh' }).length, 1);
 
   const contenderBegin = contender.request(2, 'tools/call', {
-    name: 'unity_router_workspace_begin', arguments: { project: 'A', ttlSec: 60 },
+    name: 'unity_router_workspace_begin', arguments: { project: 'A', ttlSec: 60, waitSec: 3 },
   });
   await waitUntil(() => core.leases.listQueued({ key: 'source-refresh' }).length === 1);
   assert.equal(contender.messages.some((message) => message.id === 2), false);
@@ -1718,7 +1958,7 @@ test('queued mutation gets a fresh forced audit after an older status snapshot',
   assert(!events.includes('must-not-run-on-stale-audit'));
 });
 
-test('an unconfigured or path-unknown Editor blocks dispatch globally', async (t) => {
+test('an unconfigured or path-unknown Editor blocks dispatch for a project without its own open Editor', async (t) => {
   for (const kind of ['unconfigured_editor', 'editor_project_unknown']) {
     const harness = await fixture(t);
     const journal = await OperationJournal.open(harness.config.broker.journalFile);
@@ -1742,6 +1982,210 @@ test('an unconfigured or path-unknown Editor blocks dispatch globally', async (t
     assert.equal(blocked.result?.structuredContent?.code, 'SYSTEM_CONCURRENCY_UNSAFE');
     await core.close();
   }
+});
+
+test('an unconfigured or path-unknown Editor does not block a project whose own Editor is open', async (t) => {
+  for (const kind of ['unconfigured_editor', 'editor_project_unknown']) {
+    const harness = await fixture(t);
+    const journal = await OperationJournal.open(harness.config.broker.journalFile);
+    const core = new BrokerCore({
+      config: harness.config,
+      journal,
+      env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+      processAuditor: async () => ({
+        ok: false,
+        findings: [{ severity: 'error', kind, pid: 993, projectPath: '/SymlinkOrUnknown' }],
+        editors: [
+          { pid: 778, projectPath: harness.config.projects[0].path },
+          { pid: 993, projectPath: kind === 'unconfigured_editor' ? '/SymlinkOrUnknown' : null },
+        ],
+        beeBackends: [],
+      }),
+    });
+    const client = attach(core, 'A', { clientId: `own-editor-${kind}` });
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+    const allowed = await client.request(2, 'tools/call', {
+      name: 'mutate_once', arguments: { marker: `allowed-${kind}` },
+    });
+    assert.equal(allowed.result?.isError, false);
+    await core.close();
+  }
+});
+
+function seatOverflowAudit(harness, { routableEditorCount, editors }) {
+  return {
+    ok: false,
+    findings: [
+      { severity: 'warning', kind: 'batchmode_unity_process', pid: 900, projectPath: null, projectPathArgument: '.' },
+      {
+        severity: 'error',
+        kind: 'editor_seat_limit_exceeded',
+        editorCount: editors.length + 1,
+        interactiveEditorCount: editors.length,
+        batchCount: 1,
+        routableEditorCount,
+        maxConcurrentEditors: harness.config.license.maxConcurrentEditors,
+        pids: [...editors.map((editor) => editor.pid), 900],
+      },
+    ],
+    editors,
+    batchProcesses: [{ pid: 900, projectPath: null, projectPathArgument: '.' }],
+    beeBackends: [],
+  };
+}
+
+test('single-seat: a batchmode run that overflows the seat count stalls only projects without an open Editor', async (t) => {
+  const harness = await fixture(t, {
+    projects: ['A', 'B'],
+    license: { mode: 'single-seat', maxConcurrentEditors: 1 },
+  });
+  const journal = await OperationJournal.open(harness.config.broker.journalFile);
+  const core = new BrokerCore({
+    config: harness.config,
+    journal,
+    editorLifecycle: fakeEditorLifecycle(harness.config),
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => seatOverflowAudit(harness, {
+      routableEditorCount: 1,
+      editors: [{ pid: 778, projectPath: harness.config.projects[0].path }],
+    }),
+    toolRefreshIntervalMs: 0,
+  });
+  t.after(() => core.close());
+  const open = attach(core, 'A', { clientId: 'open-editor-owner' });
+  const closed = attach(core, 'B', { clientId: 'closed-project-client' });
+  for (const client of [open, closed]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+
+  const allowed = await open.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'own-editor-still-served' },
+  });
+  assert.equal(allowed.result?.isError, false);
+  assert((await readFile(harness.stateFile, 'utf8')).includes('own-editor-still-served'));
+
+  const blocked = await closed.request(2, 'tools/call', { name: 'editor_status', arguments: {} });
+  assert.equal(blocked.result.structuredContent.code, 'EDITOR_PROCESS_AUDIT_UNSAFE');
+  assert(blocked.result.structuredContent.findings.some((finding) =>
+    finding.kind === 'editor_seat_limit_exceeded'));
+});
+
+test('a seat overflow among routable Editors still blocks every project', async (t) => {
+  const cases = [
+    [{ mode: 'single-seat', maxConcurrentEditors: 1 }, 'EDITOR_PROCESS_AUDIT_UNSAFE'],
+    [{ mode: 'floating', maxConcurrentEditors: 2 }, 'SYSTEM_CONCURRENCY_UNSAFE'],
+  ];
+  for (const [license, code] of cases) {
+    const harness = await fixture(t, { projects: ['A', 'B', 'C'], license });
+    const journal = await OperationJournal.open(harness.config.broker.journalFile);
+    const editors = harness.config.projects
+      .slice(0, license.maxConcurrentEditors + 1)
+      .map((project, index) => ({ pid: 780 + index, projectPath: project.path }));
+    const core = new BrokerCore({
+      config: harness.config,
+      journal,
+      editorLifecycle: fakeEditorLifecycle(harness.config),
+      env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+      processAuditor: async () => seatOverflowAudit(harness, {
+        routableEditorCount: editors.length,
+        editors,
+      }),
+      toolRefreshIntervalMs: 0,
+    });
+    const client = attach(core, 'A', { clientId: `routable-overflow-${license.mode}` });
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+    const blocked = await client.request(2, 'tools/call', {
+      name: 'mutate_once', arguments: { marker: `must-not-dispatch-${license.mode}` },
+    });
+    assert.equal(blocked.result?.structuredContent?.code, code);
+    assert.equal(core.children.size, 0);
+    await core.close();
+  }
+});
+
+test('a main-thread timeout fences heavy work only for the project whose Editor timed out', async (t) => {
+  const harness = await fixture(t, { projects: ['A', 'B'] });
+  const journal = await OperationJournal.open(harness.config.broker.journalFile);
+  const core = new BrokerCore({
+    config: harness.config,
+    journal,
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => CLEAN_AUDIT,
+  });
+  t.after(() => core.close());
+  const timedOutOwner = attach(core, 'A', { clientId: 'timed-out-owner' });
+  const bystander = attach(core, 'B', { clientId: 'other-project-client' });
+  for (const client of [timedOutOwner, bystander]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+
+  const timedOut = await timedOutOwner.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { mainThreadTimeout: true, marker: 'main-thread-timeout' },
+  });
+  assert.equal(timedOut.result?.structuredContent?.reasonCode, 'UNITY_MAIN_THREAD_TIMEOUT');
+  const operationId = timedOut.result.structuredContent.operationId;
+  assert.deepEqual(core.budget.listHeavyHolds(), [operationId]);
+  assert.equal(core.budget.snapshot().heldHeavy, 1);
+
+  const sameProject = await timedOutOwner.request(3, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'same-project-heavy' },
+  });
+  assert.equal(sameProject.result?.structuredContent?.code, 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE');
+  assert.deepEqual(sameProject.result.structuredContent.operationIds, [operationId]);
+
+  const otherProject = await bystander.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy' },
+  });
+  assert.equal(otherProject.result?.isError, false);
+  // A real adapter acknowledges delivery; without it the bystander's own
+  // mutation would be fenced as undelivered when the broker restarts below.
+  assert.equal(await core.acknowledgeResponse(bystander.clientId, {
+    operationId: readRouterOperationMeta(otherProject.result).routerOperationId,
+    requestId: 2,
+  }), true);
+  const events = await readFile(harness.stateFile, 'utf8');
+  assert(events.includes('other-project-heavy'));
+  assert(!events.includes('same-project-heavy'));
+
+  // The scope survives a broker restart: the hold is rebuilt from the journal
+  // for the same project only.
+  await core.close();
+  const restarted = new BrokerCore({
+    config: harness.config,
+    journal: await OperationJournal.open(harness.config.broker.journalFile),
+    env: { ...process.env, FAKE_UNITY_STATE_FILE: harness.stateFile, FAKE_UNITY_VERSION: '1.0.0-beta.3' },
+    processAuditor: async () => CLEAN_AUDIT,
+  });
+  t.after(() => restarted.close());
+  const [projectA, projectB] = harness.config.projects;
+  assert.deepEqual(restarted.budget.listHeavyHolds(projectA.key), [operationId]);
+  assert.deepEqual(restarted.budget.listHeavyHolds(projectB.key), []);
+  const restartedOwner = attach(restarted, 'A', { clientId: 'timed-out-owner-after-restart' });
+  const restartedBystander = attach(restarted, 'B', { clientId: 'other-project-after-restart' });
+  for (const client of [restartedOwner, restartedBystander]) {
+    await client.request(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+  }
+  const stillFenced = await restartedOwner.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'same-project-heavy-after-restart' },
+  });
+  assert.equal(stillFenced.result?.structuredContent?.code, 'PROJECT_HEAVY_UNKNOWN_OUTCOME_FENCE');
+  const otherAfterRestart = await restartedBystander.request(2, 'tools/call', {
+    name: 'mutate_once', arguments: { marker: 'other-project-heavy-after-restart' },
+  });
+  assert.equal(otherAfterRestart.result?.isError, false);
+  const eventsAfterRestart = await readFile(harness.stateFile, 'utf8');
+  assert(eventsAfterRestart.includes('other-project-heavy-after-restart'));
+  assert(!eventsAfterRestart.includes('same-project-heavy-after-restart'));
 });
 
 test('a process conflict appearing while queued is re-audited and blocked before Unity dispatch', async (t) => {
@@ -1955,7 +2399,7 @@ test('workspace begin re-audits after waiting for the source-refresh lease', asy
   });
 
   const begin = client.request(2, 'tools/call', {
-    name: 'unity_router_workspace_begin', arguments: { project: 'A', ttlSec: 60 },
+    name: 'unity_router_workspace_begin', arguments: { project: 'A', ttlSec: 60, waitSec: 3 },
   });
   await waitUntil(() => core.leases.listQueued({ key: 'source-refresh' }).length === 1);
   assert.equal(auditCalls, 1);
