@@ -251,6 +251,32 @@ test('a project path with whitespace is not mistaken for the configured project 
   assert.deepEqual(bothOpen.batchProcesses, [{ pid: 120, projectPath: '/Work/Game B' }]);
   assert.equal(bothOpen.findings.some((finding) => finding.kind === 'duplicate_project_editor'), false);
 
+  // A trailing slash names the same directory and must not fall back to the shorter project.
+  const trailingSlash = auditProcessTable(parseProcessTable(`
+  100 1 ${unity} -projectpath /Work/Game B/ -useHub
+  110 1 ${unity} -projectPath /Work/Game/
+  `), options);
+  assert.equal(trailingSlash.ok, true);
+  assert.deepEqual(trailingSlash.editors, [
+    { pid: 100, projectPath: '/Work/Game B' },
+    { pid: 110, projectPath: '/Work/Game' },
+  ]);
+
+  // Anything else that could still be the longer project is unknown, never the shorter one.
+  for (const spelling of ['/Work/Game Beta -useHub', '/Work/Game B/Sub -useHub', '/Work//Game B -useHub', '/Work/Game B']) {
+    const ambiguous = auditProcessTable(parseProcessTable(`
+    100 1 ${unity} -projectpath ${spelling}
+    `), { configuredProjectPaths: ['/Work/Game', '/Work/Game B', '/Work/Game B Two'], maxConcurrentEditors: 2 });
+    if (spelling === '/Work/Game B') {
+      // Exactly a configured path, and the still longer sibling is not spelled out.
+      assert.deepEqual(ambiguous.editors, [{ pid: 100, projectPath: '/Work/Game B' }], spelling);
+      continue;
+    }
+    assert.equal(ambiguous.ok, false, spelling);
+    assert.deepEqual(ambiguous.editors, [{ pid: 100, projectPath: null }], spelling);
+    assert(ambiguous.findings.some((finding) => finding.kind === 'editor_project_unknown'), spelling);
+  }
+
   // A path that is not configured keeps the old first-word reading and fails closed.
   const unknownSibling = auditProcessTable(parseProcessTable(`
   100 1 ${unity} -projectpath /Other/My Project -useHub
@@ -258,6 +284,27 @@ test('a project path with whitespace is not mistaken for the configured project 
   assert.equal(unknownSibling.ok, false);
   assert(unknownSibling.findings.some((finding) =>
     finding.kind === 'unconfigured_editor' && finding.projectPath === '/Other/My'));
+});
+
+test('a batchmode run started by an Editor owns its own compiler', () => {
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.17f1/Unity.app/Contents';
+  const nested = auditProcessTable(parseProcessTable(`
+  100 1 ${unity}/MacOS/Unity -projectpath /ProjectA -useHub
+  101 100 ${unity}/Tools/bee_backend --profile editor
+  120 100 ${unity}/MacOS/Unity -batchmode -nographics -projectPath /ProjectB -runTests
+  121 120 ${unity}/Tools/bee_backend --profile batch
+  `), { configuredProjectPaths: ['/ProjectA', '/ProjectB'], maxConcurrentEditors: 2 });
+  assert.deepEqual(nested.beeBackends, [
+    { pid: 101, ppid: 100, editorPid: 100 },
+    { pid: 121, ppid: 120, editorPid: null, batchPid: 120 },
+  ]);
+  assert.equal(nested.ok, false);
+  assert.deepEqual(nested.findings.find((finding) => finding.kind === 'bee_backend_multiple_editor_sessions'), {
+    severity: 'error',
+    kind: 'bee_backend_multiple_editor_sessions',
+    editorPids: [100, 120],
+    pids: [101, 121],
+  });
 });
 
 test('reports how many routable Editors take part in a seat overflow', () => {

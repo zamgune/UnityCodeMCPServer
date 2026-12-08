@@ -24,38 +24,57 @@ function projectArgumentValue(command) {
   return match[1] ?? match[2] ?? match[3];
 }
 
-// `ps` joins the arguments with single spaces and drops their quoting, so a
-// path that contains whitespace arrives as several words and the first word
-// alone can be another configured project ("/Work/Game" for "/Work/Game B").
-// Prefer the longest configured path that the text after the flag starts with
-// at an argument boundary.
-function configuredProjectArgument(command, configuredPaths) {
-  const match = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
-  if (!match) return null;
-  const rest = match[1];
-  let best = null;
-  for (const candidate of configuredPaths) {
-    const atBoundary = rest === candidate
-      || (rest.startsWith(candidate) && /\s/.test(rest[candidate.length]));
-    if (atBoundary && (best == null || candidate.length > best.length)) best = candidate;
-  }
-  return best;
-}
-
+// `ps` joins the arguments with single spaces and drops their quoting, so the
+// argument boundaries are gone: a path that contains whitespace arrives as
+// several words, and its first word alone can be another configured project
+// ("/Work/Game" for "/Work/Game B"). Read the text after the flag as the
+// longest configured path it starts with at an argument boundary, and report
+// the path as unknown whenever a configured project could still be hiding
+// behind a shorter reading.
 function projectArgument(command, configuredPaths = []) {
-  const configuredMatch = configuredProjectArgument(command, configuredPaths);
-  if (configuredMatch != null) return configuredMatch;
-  const value = projectArgumentValue(command);
-  // `ps` does not expose the observed process's working directory, so a
-  // relative value such as `-projectPath .` cannot be attributed to a project.
-  // Resolving it against the broker's own cwd would invent a path under the
-  // router install. Report it as unknown instead.
-  if (value == null || !path.isAbsolute(value)) return null;
-  // Process auditing runs in the broker. Never dereference a configured or
-  // observed external-volume path here: a stalled mount could otherwise hang
-  // status/doctor before the bounded project-access helper gets a chance to
-  // classify it.
-  return path.resolve(value);
+  const flag = command.match(/(?:--project-path|-projectpath)(?:\s+|=)(.*)$/i);
+  if (!flag) return null;
+  const rest = flag[1];
+  let value = null;
+  let after = '';
+  let quoted = false;
+  for (const candidate of configuredPaths) {
+    if (!rest.startsWith(candidate)) continue;
+    // A trailing slash names the same directory.
+    const boundary = rest.slice(candidate.length).match(/^\/*(?=\s|$)/);
+    if (!boundary || (value != null && candidate.length <= value.length)) continue;
+    value = candidate;
+    after = rest.slice(candidate.length + boundary[0].length);
+  }
+  if (value == null) {
+    const word = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    if (!word) return null;
+    const raw = word[1] ?? word[2] ?? word[3];
+    // `ps` does not expose the observed process's working directory, so a
+    // relative value such as `-projectPath .` cannot be attributed to a
+    // project. Resolving it against the broker's own cwd would invent a path
+    // under the router install. Report it as unknown instead.
+    if (!path.isAbsolute(raw)) return null;
+    // Process auditing runs in the broker. Never dereference a configured or
+    // observed external-volume path here: a stalled mount could otherwise hang
+    // status/doctor before the bounded project-access helper gets a chance to
+    // classify it.
+    value = path.resolve(raw);
+    after = rest.slice(word[0].length);
+    quoted = word[3] == null;
+  }
+  // Unity's own arguments start with "-". A next word that does not may be the
+  // rest of a longer path. When a configured project extends this reading by
+  // whitespace, nothing here can tell the two apart, so the path is unknown.
+  const nextWord = after.trim().split(/\s+/)[0];
+  if (!quoted && nextWord && !nextWord.startsWith('-')) {
+    for (const other of configuredPaths) {
+      if (other.length > value.length && other.startsWith(value) && /\s/.test(other[value.length])) {
+        return null;
+      }
+    }
+  }
+  return value;
 }
 
 function relativeProjectArgument(command) {
@@ -239,13 +258,15 @@ export function auditProcessTable(processes, {
 
   const editorPids = new Set(editors.map((editor) => editor.pid));
   const batchPids = new Set(batchProcesses.map((batch) => batch.pid));
+  const instancePids = new Set([...editorPids, ...batchPids]);
   const beeBackends = beeProcesses.map((proc) => {
-    const editorPid = findAncestorEditorPid(proc, processByPid, editorPids);
-    // A bee backend compiling for a batchmode run has a live owner: it is not
+    // The nearest Unity instance above the compiler owns it. A batchmode run
+    // started by an Editor compiles for itself, not for that Editor, and a
+    // bee backend compiling for a batchmode run has a live owner: it is not
     // orphaned, and it is not a second routable Editor session either.
-    const batchPid = editorPid == null
-      ? findAncestorEditorPid(proc, processByPid, batchPids)
-      : null;
+    const ownerPid = findAncestorEditorPid(proc, processByPid, instancePids);
+    const editorPid = editorPids.has(ownerPid) ? ownerPid : null;
+    const batchPid = batchPids.has(ownerPid) ? ownerPid : null;
     return Object.freeze(batchPid == null
       ? { pid: proc.pid, ppid: proc.ppid, editorPid }
       : { pid: proc.pid, ppid: proc.ppid, editorPid, batchPid });
