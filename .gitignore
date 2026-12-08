@@ -92,3 +92,7 @@ UnityCodeMcpServerLog.log
 
 # MCP file-transport runtime messages
 .unityCodeMcpServer/messages/
+
+# graft code-graph index (local only)
+graft/
+.ignore
