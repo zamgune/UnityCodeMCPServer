@@ -490,7 +490,10 @@ sh Tools/unity-mcp-router/scripts/install-unattended-app.sh
 1. `editor_status`가 정확한 project path, `ready`, compile/import/domain reload 없음, Play Mode
    정지를 보여야 한다.
 2. status tool이 있는 operation(test, build, build target 전환, recompile, package)은 그 tool이
-   끝났다고 직접 말하거나, 그런 작업의 기록이 아예 없다고(`idle`: 시작된 적이 없음) 말해야 한다.
+   끝났다고 직접 말해야 한다. build, build target 전환, recompile은 status 기록이 아예 없다는
+   답(`idle`)도 받아들인다. 이 셋은 시작하기 전에 status를 쓰고, 도는 동안에는 Editor가
+   compile 중이거나 main thread를 쥐고 있어 1을 통과하지 못하기 때문이다. package는 Editor가
+   `ready`인 채로 UPM이 뒤에서 돌고 status도 시작한 뒤에 쓰므로 `idle`을 쉬는 상태로 보지 않는다.
    진행 중(`OPERATION_STATUS_ACTIVE`)은 물론이고 읽을 수 없는 답, 조회 실패, Pipeline의
    `Test run failed: ...`처럼 실행이 끝났는지 증명하지 못하는 답
    (`OPERATION_STATUS_UNREADABLE`, `OPERATION_STATUS_UNAVAILABLE`)도 쉬는 상태로 보지 않는다.

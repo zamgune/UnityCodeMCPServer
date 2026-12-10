@@ -9,6 +9,7 @@ import {
   isSuccessfulRecompileCompletion,
   responseIsActive,
   responseIsErroredTerminal,
+  responseIsResting,
   responseIsTerminal,
   responseMatchesAsyncCorrelation,
   responseStartsAsync,
@@ -42,6 +43,27 @@ test('extracts nested or JSON-text statuses and recognizes terminal state', () =
   assert.deepEqual([...responseStatuses({ content: [{ text: '{"status":"completed"}' }] })], ['completed']);
   assert.equal(responseIsTerminal(asyncSpecFor('recompile'), { result: { status: 'up_to_date' } }), true);
   assert.equal(responseIsTerminal(asyncSpecFor('build'), { result: { status: 'building' } }), false);
+});
+
+test('a status tool that keeps no status is rest for builds, switches and recompiles only, and never an end', () => {
+  const idle = { result: { content: [{ type: 'text', text: '{"status":"idle"}' }] } };
+  for (const tool of ['build', 'build_run', 'switch_build_target', 'build_target_switch', 'recompile', 'script_recompile']) {
+    const spec = asyncSpecForRecovery(tool);
+    assert.equal(responseIsResting(spec, idle), true, tool);
+    assert.equal(responseIsTerminal(spec, idle), false, tool);
+    assert.equal(responseIsActive(spec, idle), false, tool);
+  }
+  // UPM works behind a ready Editor, and a test status has its own word for no run.
+  for (const tool of ['package_add', 'package_remove', 'package_resolve', 'test_run', 'run_tests']) {
+    assert.equal(responseIsResting(asyncSpecForRecovery(tool), idle), false, tool);
+  }
+  const build = asyncSpecForRecovery('build_run');
+  assert.equal(responseIsResting(build, { result: { status: 'building' } }), false);
+  assert.equal(responseIsResting(build, { result: { status: 'completed' } }), false);
+  assert.equal(responseIsResting(build, { result: { status: 'mystery' } }), false);
+  assert.equal(responseIsResting(build, { result: { isError: true, content: [{ type: 'text', text: '{"status":"idle"}' }] } }), false);
+  assert.equal(responseIsResting(build, { error: { message: 'idle' } }), false);
+  assert.equal(responseIsResting(null, idle), false);
 });
 
 test('accepts only an exact successful recompile completion, including equivalent nested JSON text', () => {

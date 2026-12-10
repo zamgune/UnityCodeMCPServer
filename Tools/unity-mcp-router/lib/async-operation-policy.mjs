@@ -1,6 +1,9 @@
-// Pipeline's build, target switch, recompile and package status tools answer
-// `idle` while they keep no status at all: nothing of that kind has been
-// started. That is rest, but it is not an end, so no tracker completes on it.
+// Pipeline's build, target switch and recompile status tools answer `idle`
+// while they keep no status at all. With an Editor that answers `ready` that
+// is rest: each of these writes its status before it starts, and while one
+// runs the Editor is compiling or its main thread is taken. It is not an end,
+// so no tracker completes on it. Package operations are left out: UPM works in
+// the background of a ready Editor, and its status is written after it starts.
 const NOTHING_STARTED = Object.freeze(['idle']);
 const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], resting: NOTHING_STARTED, exclusive: true });
 const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, exclusive: true });
@@ -22,7 +25,7 @@ const TEST_FINISHED_TEXT = Object.freeze([
 // cannot trust. Every other tracker keeps waiting on it, as it always did.
 const TEST_ERRORED_TEXT = Object.freeze([/\bTest run failed: /]);
 const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'], terminalText: TEST_FINISHED_TEXT });
-const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
+const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
 
 // Exact wire names, not a request-rewriting layer. Keep the pre-0.9 names for
 // older projects and durable journals; Pipeline 1.0 only advertises grouped names.
@@ -37,7 +40,7 @@ const SPECS = Object.freeze({
   test_run: Object.freeze({ ...TEST, when: (args) => args['async-tests'] === true, allowedMutations: ['test_cancel'] }),
   package_add: PACKAGE,
   package_remove: PACKAGE,
-  package_resolve: Object.freeze({ statusTool: 'package_status', active: ['in_progress', 'queued'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, assumeActiveOnSuccess: true }),
+  package_resolve: Object.freeze({ statusTool: 'package_status', active: ['in_progress', 'queued'], terminal: ['completed', 'failed', 'error'], assumeActiveOnSuccess: true }),
 });
 
 function collectStatuses(value, output, depth = 0) {
@@ -219,7 +222,8 @@ export function responseIsTerminal(spec, response) {
   return spec.terminalText.some((pattern) => pattern.test(text));
 }
 
-// The status tool keeps no status: nothing of this kind was ever started.
+// The status tool keeps no status of this kind, for the tools where that
+// shows, together with a ready Editor, that none is in progress.
 export function responseIsResting(spec, response) {
   if (!spec || response?.error || response?.result?.isError === true) return false;
   const statuses = [...responseStatuses(response)];

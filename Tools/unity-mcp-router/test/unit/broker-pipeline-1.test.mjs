@@ -110,6 +110,9 @@ async function fixture(t, recovered = null, {
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   await core.handle('test', { jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
   return { core, journal, messages, request, stateFile, statusFile, projectKey: config.projects[0].key, admin, otherSession,
+    // Lets the fake Editor give the answers it was told to hold (`held: true`).
+    answerHeld: (tool = 'status') => writeFile(
+      `${tool === 'editor_status' ? statusFile.replace(/\.async\.json$/, '.editor.json') : statusFile}.gate`, ''),
     // What the fake Editor answers to editor_status from now on.
     editorSays: (status) => writeFile(statusFile.replace(/\.async\.json$/, '.editor.json'), JSON.stringify(status)),
     call: (name, args = {}, ack = true) => request('tools/call', { name, arguments: args }, ack),
@@ -595,7 +598,7 @@ const fakeCalls = async (h, kind, name) => (await h.events().catch(() => []))
 test('a status answer that arrives after its operation was resolved does not fence the project again', async (t) => {
   // A recovered build whose status tool answers late, and by then for another build.
   const h = await fixture(t, { trigger: 'build_run', status: 'build_status', correlation: { buildId: 'lost-build' },
-    fileStatus: { status: 'completed', buildId: 'another-build', answerAfterMs: 600 } });
+    fileStatus: { status: 'completed', buildId: 'another-build', held: true } });
   await waitUntil(async () => await fakeCalls(h, 'call-start', 'build_status') > 0);
   const tracker = h.core.asyncByProject.get(h.projectKey);
   assert.equal(tracker.pollInFlight, true);
@@ -604,7 +607,9 @@ test('a status answer that arrives after its operation was resolved does not fen
     operationId: 'recovered', resolution: 'abandoned', confirmNoLongerRunning: true,
   });
   assert.notEqual(resolved.result.isError, true, resolved.result.content[0].text);
-  assert.equal(tracker.pollInFlight, true, 'the status answered before the resolution was written');
+  assert.equal(tracker.pollInFlight, true);
+  // Only now does the status answer.
+  await h.answerHeld();
   await waitUntil(() => tracker.pollInFlight === false);
 
   assert.equal(h.core.recoveryFaults.size, 0);
@@ -642,15 +647,20 @@ test('unattended release does not wait behind a slow call for longer than its ow
     { releaseProbeTimeoutMs: 150 });
   await h.admin('unity_router_unattended', { project: 'A', enabled: true });
   await waitUntil(async () => await fakeCalls(h, 'call-end', 'test_status') > 0);
-  // An Editor that takes long over one read keeps the project's queue busy.
-  await h.editorSays({ ...IDLE_EDITOR, delayMs: 2_500 });
-  let slowAnswered = false;
-  const slow = h.otherSession('editor_status').then((response) => { slowAnswered = true; return response; });
+  // An Editor that takes long over one read keeps the project's queue busy
+  // until the test lets that read answer.
+  await h.editorSays({ ...IDLE_EDITOR, held: true });
+  const slow = h.otherSession('editor_status');
   await waitUntil(async () => await fakeCalls(h, 'call-start', 'editor_status') > 0);
   await h.editorSays(IDLE_EDITOR);
 
-  const refused = await release(h, 'recovered');
-  assert.equal(slowAnswered, false, 'the release waited for the slow call to end');
+  let giveUp;
+  const refused = await Promise.race([
+    release(h, 'recovered'),
+    new Promise((resolve) => { giveUp = setTimeout(resolve, 10_000, null); }),
+  ]).finally(() => clearTimeout(giveUp));
+  await h.answerHeld('editor_status');
+  assert.ok(refused, 'the release waited for the slow call to end');
   assert.equal(refused.result.structuredContent.code, 'EDITOR_NOT_AT_REST');
   assert.deepEqual(refused.result.structuredContent.blockers,
     ['EDITOR_STATUS_UNAVAILABLE', 'OPERATION_STATUS_UNAVAILABLE']);

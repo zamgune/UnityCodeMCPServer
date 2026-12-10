@@ -202,6 +202,10 @@ function stateContains(kind, key) {
   return readFileSync(stateFile, 'utf8').split('\n').some((line) => line.includes(`"kind":"${kind}"`) && line.includes(`"key":"${key}"`));
 }
 
+async function heldUntilExists(file) {
+  while (!existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
 async function handle(message) {
   if (message.method === 'initialize') {
     const initializeDelayOnceMs = Math.max(
@@ -360,10 +364,10 @@ async function handle(message) {
     // A held run belongs to the Editor, not to this process: it ends at a time,
     // whichever fake process is asked afterwards.
     if (Number.isFinite(status.endsAt)) status = Date.now() < status.endsAt ? { status: 'running' } : status.final;
-    // An answer the Editor is slow to give: it arrives this much later.
-    if (Number(status.answerAfterMs) > 0) {
-      const { answerAfterMs, ...late } = status;
-      await new Promise((resolve) => setTimeout(resolve, Number(answerAfterMs)));
+    // An answer the Editor is slow to give: held until the test lets it go.
+    if (status.held === true) {
+      const { held, ...late } = status;
+      await heldUntilExists(`${asyncStatusFile}.gate`);
       status = late;
     }
     if (status.hang === true) {
@@ -529,8 +533,9 @@ async function handle(message) {
     return;
   }
   if (name === 'editor_status' && editorStatusFile && existsSync(editorStatusFile)) {
-    const { delayMs, ...said } = JSON.parse(readFileSync(editorStatusFile, 'utf8'));
+    const { delayMs, held, ...said } = JSON.parse(readFileSync(editorStatusFile, 'utf8'));
     if (Number.isFinite(delayMs)) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (held === true) await heldUntilExists(`${editorStatusFile}.gate`);
     const status = { projectPath, ...said };
     record('call-end', { id: message.id, name, projectPath, status: status.status });
     toolResult(message.id, JSON.stringify(status), status);
