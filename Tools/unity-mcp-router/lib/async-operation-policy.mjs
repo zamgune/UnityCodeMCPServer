@@ -3,7 +3,8 @@
 // is rest: each of these writes its status before it starts, and while one
 // runs the Editor is compiling or its main thread is taken. It is not an end,
 // so no tracker completes on it. Package operations are left out: UPM works in
-// the background of a ready Editor, and its status is written after it starts.
+// the background of a ready Editor, and an add or remove writes its status
+// only after the request has started.
 const NOTHING_STARTED = Object.freeze(['idle']);
 const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], resting: NOTHING_STARTED, exclusive: true });
 const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, exclusive: true });

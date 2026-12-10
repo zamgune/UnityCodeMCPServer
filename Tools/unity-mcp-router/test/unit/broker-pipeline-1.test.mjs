@@ -648,11 +648,11 @@ test('unattended release does not wait behind a slow call for longer than its ow
   await h.admin('unity_router_unattended', { project: 'A', enabled: true });
   await waitUntil(async () => await fakeCalls(h, 'call-end', 'test_status') > 0);
   // An Editor that takes long over one read keeps the project's queue busy
-  // until the test lets that read answer.
+  // until the test lets that read answer. What it is told to say stays as it
+  // is: the fake reads it only after it has logged the call.
   await h.editorSays({ ...IDLE_EDITOR, held: true });
   const slow = h.otherSession('editor_status');
   await waitUntil(async () => await fakeCalls(h, 'call-start', 'editor_status') > 0);
-  await h.editorSays(IDLE_EDITOR);
 
   let giveUp;
   const refused = await Promise.race([
