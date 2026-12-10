@@ -7,10 +7,13 @@ import { AuthManager } from './auth-manager.mjs';
 import {
   asyncCorrelationFor,
   asyncSpecFor,
+  asyncSpecForInterruptedCall,
   asyncSpecForRecovery,
   isBuildTool,
   isRecompileTool,
   isSuccessfulRecompileCompletion,
+  responseIsActive,
+  responseIsErroredTerminal,
   responseIsTerminal,
   responseMatchesAsyncCorrelation,
   responseStartsAsync,
@@ -37,6 +40,13 @@ import { NULL_WORKSPACE_LEASE_STORE } from './workspace-lease-store.mjs';
 const SERVER_VERSION = BUILD_INFO.version;
 const SAFE_FORWARDED_METHODS = new Set(['resources/read', 'prompts/get', 'completion/complete']);
 const DELIVERY_ACK_TIMEOUT_MS = 5_000;
+// How long a followed test run may stay unseen in its own status before the
+// router gives up on it. A run in progress answers within seconds; a blocked
+// Editor main thread makes each status call take a minute.
+const ASYNC_START_CONFIRM_MS = 120_000;
+// The status asked just before a test run is dispatched answers in well under
+// a second from a responsive Editor.
+const ASYNC_BASELINE_TIMEOUT_MS = 15_000;
 const TOOL_CATALOG_RECOVERY_GRACE_MS = 10_000;
 const TOOL_CATALOG_RECOVERY_POLL_MS = 200;
 const LIFECYCLE_CATALOG_PROOF_TIMEOUT_MS = 2_000;
@@ -434,8 +444,10 @@ export class BrokerCore {
     toolCatalogRecoveryGraceMs = TOOL_CATALOG_RECOVERY_GRACE_MS,
     toolCatalogRecoveryPollMs = TOOL_CATALOG_RECOVERY_POLL_MS,
     workspaceSweepIntervalMs = 30_000,
+    asyncStartConfirmMs = ASYNC_START_CONFIRM_MS,
   }) {
     this.config = config;
+    this.asyncStartConfirmMs = asyncStartConfirmMs;
     this.journal = journal;
     this.workspaceStore = workspaceStore;
     this.logger = logger.child({ brokerId, brokerPid: process.pid });
@@ -1241,6 +1253,34 @@ export class BrokerCore {
             { publicOperationStatus: true, structuredExtra: { dispatchBlocked: true } },
           );
         }
+        const followSpec = asyncSpecForInterruptedCall(operation.toolName);
+        if (followSpec) {
+          // A run can only be followed past a lost call if its status can be
+          // told apart from an earlier run's. That needs the status to be at
+          // rest right before this dispatch: an in-progress status seen later
+          // is then this run and no other.
+          // It is asked once: an Editor that cannot answer now (still
+          // reloading, stale token) just leaves this run unfollowed.
+          const baseline = await child.request(
+            'tools/call',
+            { name: followSpec.statusTool, arguments: {} },
+            Math.min(ASYNC_BASELINE_TIMEOUT_MS, remainingMs()),
+            {
+              protocolVersion: connection.protocolVersion,
+              clientInfo: connection.clientInfo,
+              requireAlreadyStarted: true,
+              deadlineAt: schedulerContext.deadlineAt,
+              isCancelled: () => operation.cancelRequested,
+            },
+          );
+          operation.statusAtRestBeforeDispatch = responseIsTerminal(followSpec, baseline)
+            && !responseIsActive(followSpec, baseline);
+          if (baseline.transportFailure === true && baseline.dispatched !== false) {
+            // The child may still be busy with the unanswered status call. The
+            // dispatch loop below starts and audits a fresh one.
+            await child.stop('tool-retry');
+          }
+        }
         operation.state = 'COMMITTING';
         await this.journal.markDispatching(operation.operationId);
         if (operation.cancelRequested) {
@@ -1364,6 +1404,56 @@ export class BrokerCore {
         if (classification.mutation) {
           if (response.transportFailure === true && response.dispatched !== false) {
             await child.stop();
+            const followSpec = operation.statusAtRestBeforeDispatch === true
+              ? asyncSpecForInterruptedCall(operation.toolName)
+              : null;
+            if (followSpec) {
+              // Unity CLI 1.0 holds a test call open until the run ends, so a
+              // run longer than the call limit always lands here while the
+              // Editor carries on. Follow it through its status tool instead
+              // of fencing the project until someone resolves it by hand.
+              await this.journal.markRunning(operation.operationId, followSpec.statusTool);
+              operation.state = 'RUNNING';
+              this.#armDeliveryAcknowledgement(operation);
+              this.#retainAsyncTracker({
+                project,
+                operation,
+                spec: followSpec,
+                leases: acquired.splice(0),
+                identity,
+                deliveryUncertain: !operation.deliveryAcknowledged,
+                startUnconfirmed: true,
+                callLost: true,
+              });
+              this.logger.info('following a test run that outlived its call', {
+                project: operation.projectName,
+                operationId: operation.operationId,
+                tool: operation.toolName,
+                reason: response.error?.message ?? null,
+              });
+              return withOperationMetadata(
+                textResult(
+                  `The router stopped waiting for ${operation.toolName} before it answered ` +
+                    `(${response.error?.message ?? 'the call was lost'}). A test run carries on inside the Editor, ` +
+                    `so the router is following it with ${followSpec.statusTool} and releases the project when the ` +
+                    `run ends. Do not start the run again. Poll ${followSpec.statusTool} until it is terminal, then ` +
+                    `check unity_router_operation_status before trusting the results: COMPLETED means the router ` +
+                    `saw this run in progress and saw it end. UNKNOWN_OUTCOME means it could not establish that ` +
+                    `(${followSpec.statusTool} may describe an earlier run, or the run ended in an error), and the ` +
+                    `operation has to be resolved with unity_router_operation_resolve. ` +
+                    `Operation: ${operation.operationId}.`,
+                  false,
+                  { operationId: operation.operationId, state: 'RUNNING', code: 'TEST_RUN_FOLLOWED' },
+                ),
+                operation.operationId,
+                'RUNNING',
+                {
+                  deliveryAckRequired: true,
+                  publicOperationStatus: true,
+                  structuredExtra: { statusTool: followSpec.statusTool },
+                },
+              );
+            }
             await this.journal.markUnknownOutcome(operation.operationId);
             operation.state = 'UNKNOWN_OUTCOME';
             this.#addUnknownFence(project.key, operation.operationId);
@@ -2968,6 +3058,7 @@ export class BrokerCore {
               recovered: this.asyncByProject.get(project.key).recovered,
               deliveryUncertain: this.asyncByProject.get(project.key).deliveryUncertain,
               terminalObserved: this.asyncByProject.get(project.key).terminalObserved,
+              startUnconfirmed: this.asyncByProject.get(project.key).startUnconfirmed,
             }
           : null,
         deliveryPending: this.#deliveryPendingForProject(project.key)
@@ -3458,6 +3549,8 @@ export class BrokerCore {
     identity,
     recovered = false,
     deliveryUncertain = false,
+    startUnconfirmed = false,
+    callLost = false,
   }) {
     const prior = this.asyncByProject.get(project.key);
     if (prior && prior.operationId !== operation.operationId) {
@@ -3485,6 +3578,14 @@ export class BrokerCore {
       identity,
       recovered,
       deliveryUncertain,
+      // Set when the trigger call was lost instead of answered: nothing has
+      // shown yet that the operation really began.
+      startUnconfirmed,
+      startConfirmDeadlineAt: startUnconfirmed ? Date.now() + this.asyncStartConfirmMs : null,
+      // The trigger's own answer never arrived, so the status tool is the only
+      // witness of how the operation ended.
+      callLost,
+      outcomeUnknown: false,
       terminalObserved: false,
       recompileListChangedEpochAtDispatch: operation.recompileListChangedEpochAtDispatch
         ?? this.#childToolListChangedEpoch(project.key),
@@ -3494,7 +3595,44 @@ export class BrokerCore {
       pollInFlight: false,
     };
     this.asyncByProject.set(project.key, tracker);
-    this.#scheduleAsyncPoll(tracker, recovered ? 250 : 1_000);
+    this.#scheduleAsyncPoll(tracker, recovered || startUnconfirmed ? 250 : 1_000);
+  }
+
+  // A lost trigger call proves nothing about its operation, and the status tool
+  // keeps answering for the previous one until a new one begins. So only a
+  // status that shows the operation in progress confirms it; a finished status
+  // seen first may be an earlier run's and must not release the project.
+  #asyncStartRefuted(tracker, response) {
+    if (!tracker.startUnconfirmed) return false;
+    if (responseIsActive(tracker.spec, response)) {
+      tracker.startUnconfirmed = false;
+      return false;
+    }
+    return responseIsTerminal(tracker.spec, response);
+  }
+
+  // With the trigger's answer lost, a status that ended in an error is not proof
+  // that the operation ended: Pipeline reports a run it lost track of that way
+  // while the Editor may still be running it. Keep the project fenced.
+  #distrustErroredEnd(tracker, response) {
+    if (!tracker.callLost || !responseIsErroredTerminal(tracker.spec, response)) return;
+    tracker.outcomeUnknown = true;
+    this.logger.warn('followed operation ended in an error status; fencing the project', {
+      operationId: tracker.operationId,
+      statusTool: tracker.spec.statusTool,
+    });
+  }
+
+  // Ends an unconfirmed tracker the way the lost call used to end: the outcome
+  // stays unknown and the project stays fenced until it is resolved.
+  #abandonUnconfirmedAsyncTracker(tracker, reason) {
+    tracker.outcomeUnknown = true;
+    this.logger.warn('followed operation was never seen in progress; fencing the project', {
+      operationId: tracker.operationId,
+      statusTool: tracker.spec.statusTool,
+      reason,
+    });
+    return this.#completeAsyncTracker(tracker);
   }
 
   #scheduleAsyncPoll(tracker, delayMs) {
@@ -3516,6 +3654,10 @@ export class BrokerCore {
     tracker.pollInFlight = true;
     tracker.timer = null;
     try {
+      if (tracker.startUnconfirmed && Date.now() >= tracker.startConfirmDeadlineAt) {
+        await this.#abandonUnconfirmedAsyncTracker(tracker, 'no status showed it in progress in time');
+        return;
+      }
       for (const lease of tracker.leases) {
         this.leases.heartbeat(lease, { ...tracker.identity, ttlMs: 10 * 60_000 });
       }
@@ -3537,6 +3679,10 @@ export class BrokerCore {
           );
         },
       });
+      if (this.#asyncStartRefuted(tracker, response)) {
+        await this.#abandonUnconfirmedAsyncTracker(tracker, 'status was already finished');
+        return;
+      }
       if (responseIsTerminal(tracker.spec, response)) {
         if (!responseMatchesAsyncCorrelation(tracker.correlation, response)) {
           tracker.correlationFault = true;
@@ -3548,6 +3694,7 @@ export class BrokerCore {
           );
           return;
         }
+        this.#distrustErroredEnd(tracker, response);
         await this.#completeAsyncTracker(tracker, response);
         return;
       }
@@ -3564,6 +3711,10 @@ export class BrokerCore {
     const tracker = this.asyncByProject.get(project.key);
     if (!tracker) return;
     if (toolName !== tracker.spec.statusTool && !tracker.spec.allowedMutations.includes(toolName)) return;
+    if (this.#asyncStartRefuted(tracker, response)) {
+      await this.#abandonUnconfirmedAsyncTracker(tracker, 'status was already finished');
+      return;
+    }
     if (responseIsTerminal(tracker.spec, response)) {
       if (!responseMatchesAsyncCorrelation(tracker.correlation, response)) {
         tracker.correlationFault = true;
@@ -3575,6 +3726,7 @@ export class BrokerCore {
         );
         return;
       }
+      this.#distrustErroredEnd(tracker, response);
       await this.#completeAsyncTracker(tracker, response);
     }
   }
@@ -3601,8 +3753,9 @@ export class BrokerCore {
     if (tracker.completionPromise) return tracker.completionPromise;
 
     const completion = (async () => {
+      const unknown = tracker.deliveryUncertain || tracker.outcomeUnknown;
       if (this.journal.get(tracker.operationId)?.state === OPERATION_STATES.RUNNING) {
-        if (tracker.deliveryUncertain) {
+        if (unknown) {
           await this.journal.markUnknownOutcome(tracker.operationId);
           this.#addUnknownFence(tracker.project.key, tracker.operationId);
         } else {
@@ -3612,7 +3765,7 @@ export class BrokerCore {
       const currentPending = this.pendingByOperation.get(tracker.operationId);
       if (currentPending) {
         this.#clearDeliveryTimer(currentPending);
-        currentPending.state = tracker.deliveryUncertain ? 'UNKNOWN_OUTCOME' : 'COMPLETED';
+        currentPending.state = unknown ? 'UNKNOWN_OUTCOME' : 'COMPLETED';
       }
       this.recoveryFaults.delete(tracker.operationId);
       tracker.correlationFault = false;

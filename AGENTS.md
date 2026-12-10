@@ -76,6 +76,9 @@ machine-wide validation turn described in
    Inspect the structured total, failed, skipped, inconclusive, and per-test results instead of
    treating request completion or `status=completed` as a pass. Never redispatch a test mutation
    whose response was lost; resolve its router operation only after independent terminal evidence.
+   If a run longer than the router's call limit answers `TEST_RUN_FOLLOWED`, keep heartbeating,
+   poll `test_status` to a terminal state, and trust the results only once
+   `unity_router_operation_status` reports that operation `COMPLETED`.
 8. For timed InputAction play, use `zamgune_play_begin`, one or more structured
    `zamgune_play_step` calls, and `zamgune_play_end` in normal and failure cleanup.
 9. Use `zamgune_capture_game_view` when evidence must include overlay UI. Use Pipeline

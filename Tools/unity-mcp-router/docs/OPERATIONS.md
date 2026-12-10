@@ -369,6 +369,7 @@ validation 시작 전:
 4. Editor가 exact target path이고 Pipeline ready이며 import/compile과 Play가 멈춘 뒤에만 Unity mutation을 시작한다.
 5. tracked async trigger가 `RUNNING`이면 status tool 외 새 mutation을 보내지 않는다.
 6. broker가 `RUNNING` operation을 restart 후 복구했거나 추적 중 trigger adapter가 끊겼다면 terminal 뒤 `UNKNOWN_OUTCOME`가 되는 것이 정상 fail-closed 동작이다. 실제 terminal 결과를 확인해 resolve한다.
+7. 테스트 실행이 `toolTimeoutSec`(300초)보다 길면 호출은 끊기지만 broker가 `test_status`로 끝까지 추적한다. 응답은 error가 아니고 `code: TEST_RUN_FOLLOWED`, `routerOperationState: RUNNING`이다. 다시 실행하지 말고 validation turn heartbeat를 유지하며 `test_status`가 terminal이 될 때까지 poll한다. 그 뒤 `unity_router_operation_status`가 `COMPLETED`인지 확인하고 결과를 신뢰한다. `COMPLETED`이면 resolve 없이 project가 풀린다. 다음 경우에는 종전처럼 `UNKNOWN_OUTCOME` fence가 남는다: dispatch 직전 `test_status`가 정지 상태(끝남·취소·실행 없음)가 아니었음, 끊긴 뒤 실행 중 status를 확인하지 못함(이미 끝난 status만 보이거나 약 120초 동안 실행 중 status 없음), Pipeline이 실행을 `error`로 끝냄(`Test run failed: ...`), 응답이 client에 전달됐음을 증명하지 못함(ACK 전 adapter 끊김·ACK 없음·broker 재시작). 조건과 한계는 `PIPELINE-1-COMPATIBILITY.md`의 "Test runs longer than the call limit".
 
 작업 종료 전:
 

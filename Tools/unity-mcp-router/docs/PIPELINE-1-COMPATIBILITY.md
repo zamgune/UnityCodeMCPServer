@@ -19,6 +19,60 @@ start async tracking. Compile success refreshes the catalog once. After a broker
 restart, known jobs are observed using their exact status name; no mutation is
 replayed and uncertain trigger delivery still produces an `UNKNOWN_OUTCOME` fence.
 
+### Test runs longer than the call limit
+
+Unity CLI 1.0.1 keeps a `test_run` call open until the run ends, with or without
+`"async-tests": true`, so the broker never receives a `running` response to track
+and every run longer than `toolTimeoutSec` (300 s) is cut. The run itself carries
+on inside the Editor. The broker therefore follows a cut `test_run` / `run_tests`
+call through `test_status` instead of fencing the project at once:
+
+- Right before it dispatches a test run the broker asks `test_status` once. The
+  run can be followed only if that answer is at rest (finished, cancelled or no
+  run). `test_status` keeps answering for the previous run until a new one
+  begins, so without this an earlier run still in progress could pass for the
+  new one. It is asked once: if the answer is `running`, an error (an Editor
+  still reloading, a stale token), or does not arrive within 15 s, a cut call
+  ends as `UNKNOWN_OUTCOME` exactly as before. Check `editor_status` is ready
+  before starting a long run.
+- A followed call returns a non-error result with `code: TEST_RUN_FOLLOWED` and
+  `routerOperationState: RUNNING`. The run must not be started again; poll
+  `test_status` for the results. `test_cancel` stays allowed.
+- After the cut the broker first has to see the run in progress. A status that
+  is already finished, or about 120 s without an in-progress status (an
+  unreachable Editor, or a synchronous run blocking its main thread), ends as
+  `UNKNOWN_OUTCOME` with the project fenced. A status call already under way
+  when the 120 s pass is still heard.
+- Once the run was seen in progress and `test_status` becomes terminal, the
+  operation is `COMPLETED` and the project accepts mutations again without
+  `unity_router_operation_resolve`. A finished run with failing tests arrives as
+  error text (`N of M tests failed`), which counts as terminal; `timed out` and
+  `Cannot connect` answers do not.
+- A run that Pipeline ends in its `error` status (`Test run failed: ...`) is
+  the exception: Pipeline also reports a run it lost track of that way while
+  the Editor may still be running the tests, so a followed run ending like that
+  is `UNKNOWN_OUTCOME` and stays fenced.
+- As for every tracked operation, the release needs the reply to have reached
+  its client. If the adapter disconnected before acknowledging the reply, did
+  not acknowledge it within 5 s, or the broker restarted while following, the
+  operation ends `UNKNOWN_OUTCOME` at the terminal status and has to be
+  resolved. After a restart the run is followed as any recovered operation: to
+  its terminal status, however long that takes.
+- Trust the results in `test_status` only once `unity_router_operation_status`
+  reports the operation `COMPLETED`. `UNKNOWN_OUTCOME` means the broker could
+  not establish that this run was in progress, ended normally and was reported
+  to its client; `test_status` may then describe an earlier run.
+- The heavy and source-refresh leases stay held until the run ends, as for any
+  tracked operation, and the validation turn cannot end before that
+  (`WORKSPACE_ASYNC_ACTIVE`). Keep heartbeating the turn while waiting.
+- If the Editor dies after the run was seen in progress, or the broker
+  restarted and the status can no longer be read, the status never becomes
+  terminal and the operation stays `RUNNING` with its leases. Resolve it with
+  `confirmNoLongerRunning=true` after confirming the Editor process is gone.
+
+Builds, recompiles and other mutations cut by the call limit are unchanged: their
+outcome is unknown and the project is fenced until resolved.
+
 Known grouped scene, hierarchy, console, test-list and completion queries receive
 the existing safe-read policy. Script execution, Play Mode, build and test mutations
 remain subject to ownership and serialization. No Editor lifecycle, licensing or

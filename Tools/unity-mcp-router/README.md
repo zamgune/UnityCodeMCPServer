@@ -287,6 +287,7 @@ Pipeline의 다음 비동기 작업은 trigger response로 끝났다고 보지 �
 | `switch_build_target` | `switch_build_target_status` | exclusive |
 | `recompile` | `recompile_status` | compile 종료까지 유지 |
 | `run_tests` with `async_tests: true` | `test_status` | 실행 중 `cancel_tests`만 예외 mutation |
+| 호출 제한(`toolTimeoutSec`)에 끊긴 `run_tests` / `test_run` | `test_status` | dispatch 직전 status가 정지 상태였고 끊긴 뒤 실행 중 status를 확인한 경우에만 terminal까지 추적. 아니면 `UNKNOWN_OUTCOME` |
 | `package_add`, `package_remove` non-wait/non-dry-run | `package_status` | package operation 종료까지 유지 |
 | `package_resolve` | `package_status` | 성공 trigger를 active로 간주 |
 

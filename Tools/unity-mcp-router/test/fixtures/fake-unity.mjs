@@ -134,6 +134,10 @@ const tools = [
         async_tests: { type: 'boolean' },
         delayMs: { type: 'number' },
         marker: { type: 'string' },
+        holdCall: { type: 'boolean' },
+        neverStarts: { type: 'boolean' },
+        finalStatus: { type: 'object' },
+        statusWhileHeld: { type: 'object' },
       },
       additionalProperties: false,
     },
@@ -346,9 +350,17 @@ async function handle(message) {
     return;
   }
   if (name === 'build_status' || name === 'test_status' || name === 'recompile_status') {
-    const status = asyncStatusFile && existsSync(asyncStatusFile)
+    let status = asyncStatusFile && existsSync(asyncStatusFile)
       ? JSON.parse(readFileSync(asyncStatusFile, 'utf8'))
       : { status: 'idle' };
+    // A held run belongs to the Editor, not to this process: it ends at a time,
+    // whichever fake process is asked afterwards.
+    if (Number.isFinite(status.endsAt)) status = Date.now() < status.endsAt ? { status: 'running' } : status.final;
+    if (typeof status.errorText === 'string') {
+      record('call-end', { id: message.id, name, projectPath, status: 'error-text' });
+      result(message.id, { content: [{ type: 'text', text: status.errorText }], isError: true });
+      return;
+    }
     record('call-end', { id: message.id, name, projectPath, status: status.status });
     toolResult(message.id, JSON.stringify(status), status);
     const terminalNotifyMs = Number(process.env.FAKE_UNITY_NOTIFY_AFTER_TERMINAL_STATUS_MS ?? 0);
@@ -443,6 +455,21 @@ async function handle(message) {
     }
     record('call-end', { id: message.id, name, projectPath, marker: args.marker });
     toolResult(message.id, JSON.stringify(queued), queued);
+    return;
+  }
+  if (name === 'run_tests' && args.holdCall === true) {
+    // Unity CLI 1.0: the call stays open until the run ends, async flag or not.
+    const delayMs = Math.max(25, Number(args.delayMs ?? 250));
+    const final = args.finalStatus ?? { status: 'completed', result: 'Passed' };
+    if (asyncStatusFile && args.neverStarts !== true) {
+      writeFileSync(asyncStatusFile, JSON.stringify(
+        args.statusWhileHeld ?? { endsAt: Date.now() + delayMs, final },
+      ));
+    }
+    setTimeout(() => {
+      record('call-end', { id: message.id, name, projectPath, marker: args.marker });
+      toolResult(message.id, JSON.stringify(final), final);
+    }, delayMs).unref();
     return;
   }
   if (name === 'run_tests') {
