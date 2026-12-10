@@ -31,10 +31,11 @@ call through `test_status` instead of fencing the project at once:
   run can be followed only if that answer is at rest (finished, cancelled or no
   run). `test_status` keeps answering for the previous run until a new one
   begins, so without this an earlier run still in progress could pass for the
-  new one. It is asked once: if the answer is `running`, an error (an Editor
-  still reloading, a stale token), or does not arrive within 5 s, a cut call
-  ends as `UNKNOWN_OUTCOME` exactly as before. The wait comes out of the run's
-  own call limit. Check `editor_status` is ready before starting a long run.
+  new one. It is asked once: if the answer is `running`, an error that is not
+  itself the verdict of a finished run (an Editor still reloading, a stale
+  token), or does not arrive within 5 s, a cut call ends as `UNKNOWN_OUTCOME`
+  exactly as before. The wait comes out of the run's own call limit. Check
+  `editor_status` is ready before starting a long run.
 - A followed call returns a non-error result with `code: TEST_RUN_FOLLOWED` and
   `routerOperationState: RUNNING`. The run must not be started again; poll
   `test_status` for the results. `test_cancel` stays allowed.
