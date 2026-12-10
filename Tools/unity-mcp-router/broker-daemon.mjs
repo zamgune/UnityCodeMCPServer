@@ -16,6 +16,7 @@ import { configFingerprint, loadConfig } from './lib/config.mjs';
 import { StructuredLogger } from './lib/logger.mjs';
 import { JsonRpcLineDecoder, encodeJsonRpcLine } from './lib/mcp-framing.mjs';
 import { OperationJournal } from './lib/operation-journal.mjs';
+import { UnattendedStore } from './lib/unattended-store.mjs';
 import { WorkspaceLeaseStore } from './lib/workspace-lease-store.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -307,7 +308,15 @@ try {
   expectedAdminToken = await loadOrCreateAdminToken(config.broker.adminTokenFile);
   const journal = await OperationJournal.open(config.broker.journalFile);
   const workspaceStore = await WorkspaceLeaseStore.open(config.broker.workspaceLeaseFile);
-  core = new BrokerCore({ config, journal, workspaceStore, logger, configHash: fingerprint });
+  const unattendedStore = await UnattendedStore.open(
+    path.join(path.dirname(config.broker.workspaceLeaseFile), 'unattended-projects.json'),
+  );
+  if (unattendedStore.loadError) {
+    logger.warn('unattended mode file was not used; no project is in unattended mode', {
+      message: unattendedStore.loadError,
+    });
+  }
+  core = new BrokerCore({ config, journal, workspaceStore, unattendedStore, logger, configHash: fingerprint });
 } catch (error) {
   for (const socket of sockets) socket.destroy();
   await new Promise((resolve) => {

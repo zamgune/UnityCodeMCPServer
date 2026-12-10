@@ -74,6 +74,13 @@ call through `test_status` instead of fencing the project at once:
   restarted and the status can no longer be read, the status never becomes
   terminal and the operation stays `RUNNING` with its leases. Resolve it with
   `confirmNoLongerRunning=true` after confirming the Editor process is gone.
+- Pipeline answers `running` whenever a test request file exists without a
+  status file, so a run that never started (for example a `test_run` sent just
+  as the Editor reloads) reads as in progress for ever while the Editor sits
+  idle, and the followed operation stays `RUNNING`. `test_cancel` clears it.
+  In unattended mode a session may ask for that itself with
+  `unity_router_operation_release` (see OPERATIONS.md); otherwise it is the
+  user's `operation resolve`.
 
 Builds, recompiles and other mutations cut by the call limit are unchanged: their
 outcome is unknown and the project is fenced until resolved. A test run tracked

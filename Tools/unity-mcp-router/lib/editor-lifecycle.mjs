@@ -179,6 +179,19 @@ function readiness(payload, expectedPath) {
   return { ready: ready && pathMatches && !compiling && !updating && isStopped(payload), blockers, compiling, updating };
 }
 
+/**
+ * Reads an `editor_status` tool result for one project. `ready` means that
+ * project's Editor answered and is idle: not compiling, importing or reloading,
+ * and out of Play Mode. Anything it cannot read counts against readiness.
+ */
+export function editorStatusReadiness(result, projectPath) {
+  let payload;
+  try { payload = toolPayload(result); }
+  catch { return { ready: false, blockers: ['EDITOR_STATUS_UNAVAILABLE'] }; }
+  const { ready, blockers } = readiness(payload, canonicalPath(projectPath));
+  return { ready, blockers };
+}
+
 function gateResult(value, defaultBlocker) {
   if (Array.isArray(value)) return value.map(blockerCode);
   if (value === undefined || value === true || value?.ok === true || value?.allowed === true) return [];

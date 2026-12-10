@@ -296,8 +296,8 @@ Pipeline의 다음 비동기 작업은 trigger response로 끝났다고 보지 �
 ## 관리자 control plane
 
 일반 Codex/Claude adapter에는 restart, drain/resume, 강제 resolution 권한이 없다. stable admin
-CLI는 `status`, `doctor`, `drain`, `resume`, 추적 가능한 standalone Editor switch와 제한된
-operation reconciliation만 노출한다.
+CLI는 `status`, `doctor`, `drain`, `resume`, 추적 가능한 standalone Editor switch, 제한된
+operation reconciliation과 프로젝트별 무인 모드 스위치만 노출한다.
 project-child restart는 stable wrapper에서도 의도적으로 거부하며, source-tree live-soak의
 명시적 `--with-restart` gate에서만 실행한다.
 
@@ -326,6 +326,17 @@ operation reconciliation은 stable admin wrapper의 고정된 config, pinned Nod
 
 ```sh
 /Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin operation resolve OPERATION_UUID confirmed_completed --confirm-no-longer-running
+```
+
+자리를 비우는 동안에는 프로젝트를 무인 모드로 둘 수 있다. 켜져 있으면 agent session이
+`unity_router_operation_release`로 그 프로젝트의 멈춘 operation 잠금을 직접 놓을 수 있고, Editor가
+쉬고 있는지는 broker가 `editor_status`와 해당 status tool로 직접 확인한다. 절차와 한계는
+[OPERATIONS.md의 무인 모드](docs/OPERATIONS.md#무인-모드-unattended-mode)에 있다. 명령 대신
+`Unity 무인 모드` 앱(`sh scripts/install-unattended-app.sh`로 설치)에서 눌러서 켜고 끌 수 있다.
+
+```sh
+/Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended on SlashNClaim --for-min 480
+/Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended off SlashNClaim
 ```
 
 ## 로그와 상태 파일

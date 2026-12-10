@@ -12,6 +12,7 @@ import {
   isBuildTool,
   isRecompileTool,
   isSuccessfulRecompileCompletion,
+  isTestRunTool,
   responseIsActive,
   responseIsErroredTerminal,
   responseIsTerminal,
@@ -20,7 +21,7 @@ import {
 } from './async-operation-policy.mjs';
 import { BUILD_INFO } from './build-info.mjs';
 import { classifyFailure } from './failure-classifier.mjs';
-import { EditorLifecycle, EDITOR_HANDOFF_STATES } from './editor-lifecycle.mjs';
+import { EditorLifecycle, EDITOR_HANDOFF_STATES, editorStatusReadiness } from './editor-lifecycle.mjs';
 import { LeaseManager } from './lease-manager.mjs';
 import { NULL_LOGGER } from './logger.mjs';
 import { auditSystemProcesses } from './macos-process-audit.mjs';
@@ -34,6 +35,7 @@ import { ProjectAccessAuditor } from './project-access-audit.mjs';
 import { ProjectScheduler, SchedulerBudget, SchedulerError } from './project-scheduler.mjs';
 import { createRecoveryPolicy, TOOL_CLASSES } from './recovery-policy.mjs';
 import { decorateTools, ToolRegistry } from './tool-registry.mjs';
+import { UnattendedStore } from './unattended-store.mjs';
 import { UnityMcpChild } from './unity-child.mjs';
 import { NULL_WORKSPACE_LEASE_STORE } from './workspace-lease-store.mjs';
 
@@ -48,6 +50,14 @@ const ASYNC_START_CONFIRM_MS = 120_000;
 // a second from a responsive Editor. The wait comes out of the run's own call
 // limit, so it is kept short.
 const ASYNC_BASELINE_TIMEOUT_MS = 5_000;
+// Unattended release. The Editor has to look idle twice, this far apart, so a
+// Play Mode or compile that is just starting is not mistaken for rest. A test
+// run the broker cancels gets a little longer to leave its own status, and one
+// status call is not waited for longer than an idle Editor ever needs.
+const RELEASE_SETTLE_MS = 3_000;
+const RELEASE_CANCEL_WAIT_MS = 15_000;
+const RELEASE_PROBE_TIMEOUT_MS = 10_000;
+const UNATTENDED_MAX_MINUTES = 7 * 24 * 60;
 const TOOL_CATALOG_RECOVERY_GRACE_MS = 10_000;
 const TOOL_CATALOG_RECOVERY_POLL_MS = 200;
 const LIFECYCLE_CATALOG_PROOF_TIMEOUT_MS = 2_000;
@@ -409,9 +419,34 @@ export const BROKER_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'unity_router_operation_release',
+    description: 'Unattended mode only. Release a stuck RUNNING or UNKNOWN_OUTCOME operation of a project the user has put in unattended mode, without asking them. The router checks for itself that the Editor is at rest (ready, not compiling, Play Mode stopped), cancels a test run that is still reported in progress while the Editor is idle, and then drops the lock. The outcome of the released operation stays unknown: check the project state and run it again if its result is needed.',
+    inputSchema: {
+      type: 'object',
+      properties: { operationId: { type: 'string' } },
+      required: ['operationId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'unity_router_unattended',
+    description: 'Turn unattended mode on or off for one project. While it is on, agent sessions may release that project\'s stuck operations with unity_router_operation_release instead of waiting for the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string' },
+        enabled: { type: 'boolean' },
+        forMin: { type: 'integer', minimum: 1, maximum: UNATTENDED_MAX_MINUTES },
+      },
+      required: ['project', 'enabled'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 const ADMIN_TOOL_NAMES = new Set([
+  'unity_router_unattended',
   'unity_router_editor_use',
   'unity_router_restart',
   'unity_router_drain',
@@ -447,10 +482,17 @@ export class BrokerCore {
     workspaceSweepIntervalMs = 30_000,
     asyncStartConfirmMs = ASYNC_START_CONFIRM_MS,
     asyncBaselineTimeoutMs = ASYNC_BASELINE_TIMEOUT_MS,
+    unattendedStore = UnattendedStore.memory(),
+    releaseSettleMs = RELEASE_SETTLE_MS,
+    releaseCancelWaitMs = RELEASE_CANCEL_WAIT_MS,
   }) {
     this.config = config;
     this.asyncStartConfirmMs = asyncStartConfirmMs;
     this.asyncBaselineTimeoutMs = asyncBaselineTimeoutMs;
+    this.unattended = unattendedStore;
+    this.releaseSettleMs = releaseSettleMs;
+    this.releaseCancelWaitMs = releaseCancelWaitMs;
+    this.releasesInFlight = new Set();
     this.journal = journal;
     this.workspaceStore = workspaceStore;
     this.logger = logger.child({ brokerId, brokerPid: process.pid });
@@ -1091,7 +1133,8 @@ export class BrokerCore {
       if (classification.mutation && unresolved?.size) {
         return textResult(
           `Project "${this.projectName(project)}" is mutation-fenced by unresolved operation(s): ` +
-            `${[...unresolved].join(', ')}. Inspect project state, then use unity_router_operation_resolve.`,
+            `${[...unresolved].join(', ')}. Inspect project state, then use unity_router_operation_resolve.` +
+            this.#unattendedHint(project),
           true,
           { code: 'PROJECT_UNKNOWN_OUTCOME_FENCE', operationIds: [...unresolved] },
         );
@@ -1104,7 +1147,8 @@ export class BrokerCore {
       ) {
         return textResult(
           `Project "${this.projectName(project)}" has background ${activeAsync.triggerTool} ` +
-            `operation ${activeAsync.operationId}. Poll ${activeAsync.spec.statusTool} until terminal.`,
+            `operation ${activeAsync.operationId}. Poll ${activeAsync.spec.statusTool} until terminal.` +
+            this.#unattendedHint(project),
           true,
           {
             code: 'PROJECT_ASYNC_OPERATION_FENCE',
@@ -2298,15 +2342,7 @@ export class BrokerCore {
           editorOpenResolution = await this.journal.markResolved(childOperationId, args.resolution);
         }
       }
-      const resolved = await this.journal.markResolved(args.operationId, args.resolution);
-      this.budget.releaseHeavyHold(args.operationId);
-      for (const tracker of this.asyncByProject.values()) {
-        if (tracker.operationId === args.operationId) this.#releaseAsyncResources(tracker);
-      }
-      for (const [projectKey, operationIds] of this.unknownByProject) {
-        operationIds.delete(args.operationId);
-        if (operationIds.size === 0) this.unknownByProject.delete(projectKey);
-      }
+      const resolved = await this.#finishOperationResolution(args.operationId, args.resolution);
       if (editorOpenResolution) {
         for (const [projectKey, operationIds] of this.unknownByProject) {
           operationIds.delete(editorOpenResolution.operationId);
@@ -2316,11 +2352,43 @@ export class BrokerCore {
         this.recoveryFaults.delete(editorOpenResolution.operationId);
         this.budget.releaseHeavyHold(editorOpenResolution.operationId);
       }
-      this.pendingByOperation.delete(args.operationId);
-      this.recoveryFaults.delete(args.operationId);
       const result = editorOpenResolution
         ? { ...resolved, editorOpenResolution }
         : resolved;
+      return textResult(JSON.stringify(result, null, 2), false, result);
+    }
+    if (name === 'unity_router_operation_release') {
+      return this.#releaseOperationUnattended(connection, args.operationId);
+    }
+    if (name === 'unity_router_unattended') {
+      const project = this.projectByAlias(args.project);
+      if (!project) {
+        return textResult(
+          `Unknown project "${args.project}". Configured: ${Object.keys(this.config.aliases).join(', ')}`,
+          true,
+          { code: 'UNATTENDED_PROJECT_NOT_CONFIGURED' },
+        );
+      }
+      const timed = args.forMin !== undefined;
+      if (typeof args.enabled !== 'boolean' || (timed && (!args.enabled
+        || !Number.isSafeInteger(args.forMin) || args.forMin < 1 || args.forMin > UNATTENDED_MAX_MINUTES))) {
+        return textResult(
+          `enabled must be true or false; forMin goes with enabled=true and is 1..${UNATTENDED_MAX_MINUTES}.`,
+          true,
+          { code: 'UNATTENDED_INVALID_ARGUMENTS' },
+        );
+      }
+      const projectName = this.projectName(project);
+      if (args.enabled) {
+        await this.unattended.set(project.key, {
+          projectName,
+          until: timed ? Date.now() + args.forMin * 60_000 : null,
+        });
+      } else {
+        await this.unattended.clear(project.key);
+      }
+      const result = { project: projectName, unattended: this.#unattendedSnapshot(project) };
+      this.logger.info('unattended mode changed', result);
       return textResult(JSON.stringify(result, null, 2), false, result);
     }
     if (name === 'unity_router_workspace_begin') {
@@ -3050,6 +3118,7 @@ export class BrokerCore {
         scheduler: this.schedulers.get(project.key)?.snapshot() ?? null,
         tools: this.toolRegistry.get(project.key)?.fingerprint ?? null,
         mutationFence: [...(this.unknownByProject.get(project.key) ?? [])],
+        unattended: this.#unattendedSnapshot(project),
         backgroundOperation: this.asyncByProject.has(project.key)
           ? {
               operationId: this.asyncByProject.get(project.key).operationId,
@@ -3731,7 +3800,7 @@ export class BrokerCore {
   }
 
   async #completeAsyncTracker(tracker, terminalResponse = null) {
-    if (this.asyncByProject.get(tracker.project.key) !== tracker) return;
+    if (this.asyncByProject.get(tracker.project.key) !== tracker || tracker.resolving) return;
     if (terminalResponse && !tracker.recompileTerminalEvaluated) {
       tracker.recompileTerminalEvaluated = true;
       if (isRecompileTool(tracker.triggerTool)) {
@@ -3790,6 +3859,253 @@ export class BrokerCore {
       try { this.leases.release(lease, tracker.identity); } catch { /* explicit reconciliation stays fail-closed */ }
     }
     tracker.leases.length = 0;
+  }
+
+  // What every resolution ends with: the journal record, then everything the
+  // broker was still holding for the operation.
+  async #finishOperationResolution(operationId, resolution) {
+    const trackers = [...this.asyncByProject.values()].filter((tracker) => tracker.operationId === operationId);
+    // A status that turns terminal while the resolution is being written must
+    // not have the poller end the same record a second time.
+    for (const tracker of trackers) tracker.resolving = true;
+    let resolved;
+    try {
+      resolved = await this.journal.markResolved(operationId, resolution);
+    } catch (error) {
+      for (const tracker of trackers) tracker.resolving = false;
+      throw error;
+    }
+    this.budget.releaseHeavyHold(operationId);
+    for (const tracker of trackers) this.#releaseAsyncResources(tracker);
+    for (const [projectKey, operationIds] of this.unknownByProject) {
+      operationIds.delete(operationId);
+      if (operationIds.size === 0) this.unknownByProject.delete(projectKey);
+    }
+    this.pendingByOperation.delete(operationId);
+    this.recoveryFaults.delete(operationId);
+    return resolved;
+  }
+
+  #unattendedSnapshot(project) {
+    const entry = this.unattended.get(project.key);
+    if (!entry) return { enabled: false };
+    return {
+      enabled: true,
+      since: new Date(entry.since).toISOString(),
+      until: entry.until == null ? null : new Date(entry.until).toISOString(),
+    };
+  }
+
+  // Added to a lock's refusal while its project is in unattended mode, so the
+  // session that was turned away learns it may release the lock itself.
+  #unattendedHint(project) {
+    return this.unattended.get(project.key)
+      ? ' Unattended mode is on for this project: if the operation is stuck, call ' +
+        'unity_router_operation_release with its id instead of waiting for the user.'
+      : '';
+  }
+
+  // A status or cancel call the broker makes for itself, in the project's queue.
+  // The wait for the queue counts against the same short limit as the call.
+  // `stillWanted` is asked at the moment the call leaves the queue.
+  async #brokerToolCall(project, toolName, classification, stillWanted = null) {
+    try {
+      const response = await this.schedulerFor(project).enqueue({
+        clientId: 'broker-unattended-release',
+        operationId: `unattended-release:${randomUUID()}`,
+        classification,
+        deadlineMs: RELEASE_PROBE_TIMEOUT_MS,
+        run: async ({ deadlineAt }) => {
+          if (stillWanted && !stillWanted()) return { skipped: true };
+          const timeoutMs = Math.max(1, Math.min(RELEASE_PROBE_TIMEOUT_MS, deadlineAt - Date.now()));
+          return this.childFor(project).request(
+            'tools/call',
+            { name: toolName, arguments: {} },
+            timeoutMs,
+            {
+              clientInfo: { name: 'unity-mcp-broker-unattended-release', version: SERVER_VERSION },
+              deadlineAt,
+              startupTimeoutMs: Math.min(this.config.startupTimeoutSec * 1000, timeoutMs),
+            },
+          );
+        },
+      });
+      // A call that got no answer leaves the child mid-request; the next one
+      // starts from a clean child, as the tracker's own poll does.
+      if (response.transportFailure === true && response.dispatched !== false) {
+        await this.children.get(project.key)?.stop('unattended-release-retry');
+      }
+      return response;
+    } catch (error) {
+      return { transportFailure: true, error: { message: error.message } };
+    }
+  }
+
+  // What the Editor and the operation's own status tool say right now. Nothing
+  // here is taken on the word of the session that asks for the release.
+  // `statusProblem` is null only when the status itself says the operation is
+  // over: one that cannot be read, or that ends in Pipeline's own error, says
+  // nothing about what Unity is doing.
+  async #restEvidence(project, spec) {
+    const blockers = [];
+    const editor = await this.#brokerToolCall(project, 'editor_status', TOOL_CLASSES.SAFE_READ);
+    if (editor.transportFailure || editor.error) blockers.push('EDITOR_STATUS_UNAVAILABLE');
+    else blockers.push(...editorStatusReadiness(editor.result, project.path).blockers);
+    let statusProblem = null;
+    if (spec?.statusTool) {
+      const status = await this.#brokerToolCall(project, spec.statusTool, TOOL_CLASSES.SAFE_READ);
+      if (status.transportFailure) statusProblem = 'OPERATION_STATUS_UNAVAILABLE';
+      else if (responseIsActive(spec, status)) statusProblem = 'OPERATION_STATUS_ACTIVE';
+      else if (!responseIsTerminal(spec, status) || responseIsErroredTerminal(spec, status)) {
+        statusProblem = 'OPERATION_STATUS_UNREADABLE';
+      }
+    }
+    return { blockers, statusProblem };
+  }
+
+  // Unattended mode: a session may drop a stuck operation's lock without the
+  // user, but the broker decides whether the Editor is at rest. The record is
+  // resolved as abandoned, never as completed: what the operation did stays
+  // unknown and is the session's to check.
+  async #releaseOperationUnattended(connection, operationId) {
+    const operation = this.journal.get(operationId);
+    if (!operation) return textResult(`Unknown operation "${operationId}".`, true);
+    const project = this.#projectForJournalOperation(operation);
+    // The router's own records, including the ones a handoff keeps for
+    // itself, stay with the admin reconciliation.
+    if (!project || isNativeTool(operation.method) || String(operation.method).startsWith('unity_router_')) {
+      return textResult(
+        `Operation "${operationId}" is not a Unity tool call on a configured project.`,
+        true,
+        { code: 'RELEASE_NOT_SUPPORTED' },
+      );
+    }
+    const projectName = this.projectName(project);
+    if (!this.unattended.get(project.key)) {
+      return textResult(
+        `Project "${projectName}" is not in unattended mode, so this lock is the user's to release. ` +
+          'Report the stuck operation and carry on with work that does not need it. Only the user turns ' +
+          `unattended mode on (unity-mcp-router-admin unattended on ${projectName}).`,
+        true,
+        { code: 'UNATTENDED_MODE_OFF', project: projectName },
+      );
+    }
+    const locked = [OPERATION_STATES.RUNNING, OPERATION_STATES.UNKNOWN_OUTCOME];
+    if (!locked.includes(operation.state)) {
+      return textResult(
+        `Operation "${operationId}" is ${operation.state}, not RUNNING or UNKNOWN_OUTCOME.`,
+        true,
+        { code: 'OPERATION_NOT_LOCKED', state: operation.state },
+      );
+    }
+    if (this.draining || this.shuttingDown) {
+      return textResult('Broker is draining; refusing a release.', true, { code: 'BROKER_DRAINING' });
+    }
+    // While another session holds the project's validation turn, a run on it
+    // is that session's own work in progress, not a leftover.
+    const turn = [...this.workspaceRecords.values()].find((held) => held.projectKey === project.key);
+    if (turn && (turn.ownerId !== connection.id || turn.sessionNonce !== connection.sessionNonce)) {
+      return textResult(
+        `Another session holds the validation turn for project "${projectName}", so its operations are ` +
+          'that session\'s to release.',
+        true,
+        { code: 'RELEASE_TURN_HELD_ELSEWHERE', project: projectName, retryAfterSec: 30 },
+      );
+    }
+    if (this.releasesInFlight.has(project.key)) {
+      return textResult(
+        `A release is already being checked for project "${projectName}".`,
+        true,
+        { code: 'RELEASE_IN_PROGRESS', retryAfterSec: 5 },
+      );
+    }
+    this.releasesInFlight.add(project.key);
+    try {
+      const tracker = this.asyncByProject.get(project.key);
+      const ownTracker = tracker?.operationId === operationId ? tracker : null;
+      const testRun = isTestRunTool(operation.method);
+      // A test run is read with the spec that knows which ends prove nothing.
+      const spec = (testRun ? asyncSpecForInterruptedCall(operation.method) : null)
+        ?? ownTracker?.spec ?? asyncSpecForRecovery(operation.method);
+      // Cancelling is only ever aimed at this operation's own test run, never
+      // at another operation the project is tracking.
+      const cancelTool = testRun && (!tracker || ownTracker) ? spec?.allowedMutations?.[0] ?? null : null;
+      const unattended = () => Boolean(this.unattended.get(project.key));
+      // Still this operation's lock, on the same tracker, with the mode on:
+      // a run that ended while the Editor was being asked is not cancelled,
+      // and neither is the next one.
+      const stillLocked = () => locked.includes(this.journal.get(operationId)?.state)
+        && this.asyncByProject.get(project.key) === tracker
+        && unattended();
+      const atRest = (evidence) => evidence.blockers.length === 0 && !evidence.statusProblem;
+
+      let evidence = await this.#restEvidence(project, spec);
+      let cancelledRun = false;
+      if (evidence.blockers.length === 0 && evidence.statusProblem && cancelTool) {
+        // The Editor is idle and the status does not say the test run is over:
+        // a run that never started, one that left its request behind, or one
+        // Pipeline lost track of. Cancel puts the status to rest, and stops
+        // the run if there is one after all.
+        const cancel = await this.#brokerToolCall(project, cancelTool, TOOL_CLASSES.LIGHT_MUTATION, stillLocked);
+        cancelledRun = cancel.skipped !== true && cancel.transportFailure !== true;
+        if (cancelledRun) {
+          const waitUntil = Date.now() + this.releaseCancelWaitMs;
+          do {
+            await delay(250);
+            evidence = await this.#restEvidence(project, spec);
+          } while (evidence.blockers.length === 0 && evidence.statusProblem && Date.now() < waitUntil);
+        }
+      }
+      if (atRest(evidence)) {
+        await delay(this.releaseSettleMs);
+        evidence = await this.#restEvidence(project, spec);
+      }
+
+      // The tracker may have ended the record itself, on the cancelled status
+      // or on its own, while the Editor was being asked.
+      if (ownTracker?.completionPromise) await ownTracker.completionPromise.catch(() => {});
+      let record = this.journal.get(operationId);
+      if (locked.includes(record.state)) {
+        if (!atRest(evidence)) {
+          const blockers = [...evidence.blockers, ...(evidence.statusProblem ? [evidence.statusProblem] : [])];
+          return textResult(
+            `Project "${projectName}" is not at rest (${blockers.join(', ')}), so operation ${operationId} ` +
+              'stays locked. Unity may still be working: wait for it and ask again.',
+            true,
+            { code: 'EDITOR_NOT_AT_REST', operationId, project: projectName, blockers, cancelledRun, retryAfterSec: 30 },
+          );
+        }
+        if (!unattended()) {
+          return textResult(
+            `Unattended mode ended for project "${projectName}" while the release was being checked, ` +
+              `so operation ${operationId} stays locked.`,
+            true,
+            { code: 'UNATTENDED_MODE_OFF', project: projectName, cancelledRun },
+          );
+        }
+        const pending = this.pendingByOperation.get(operationId);
+        if (pending) this.#clearDeliveryTimer(pending);
+        record = await this.#finishOperationResolution(operationId, 'abandoned');
+      }
+      const result = {
+        released: true,
+        operationId,
+        project: projectName,
+        previousState: operation.state,
+        state: record.state,
+        cancelledRun,
+      };
+      this.logger.warn('operation released in unattended mode', { ...result, clientId: connection.id });
+      return textResult(
+        `Released operation ${operationId} on project "${projectName}"` +
+          `${cancelledRun ? ' after cancelling the test run its status still reported' : ''}. ` +
+          'What the operation did is unknown: check the project state and run it again if you need its result.',
+        false,
+        result,
+      );
+    } finally {
+      this.releasesInFlight.delete(project.key);
+    }
   }
 
   async #processAudit({ force = false } = {}) {

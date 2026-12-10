@@ -456,6 +456,70 @@ resolve한다. 지원되는 parent UUID를 `confirmed_completed`로 resolve하�
 handoff의 내부 `:open` journal record도 먼저 같은 resolution으로 해소한다. 내부 suffix
 id를 stable admin에 직접 전달할 필요는 없다.
 
+### 무인 모드 (unattended mode)
+
+사용자가 자리를 비운 동안 멈춘 operation 잠금 때문에 agent가 허락을 기다리며 서 있지 않도록,
+프로젝트별로 켜고 끄는 스위치다. 설치를 다시 하지 않고 바로 적용되며 broker 재시작 뒤에도
+유지된다(`~/.unity-mcp-router/unattended-projects.json`).
+
+```sh
+/Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended on PROJECT
+/Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended on PROJECT --for-min 480
+/Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended off PROJECT
+```
+
+명령을 외우지 않으려면 `Unity 무인 모드` 앱을 쓴다. Spotlight에서 "무인 모드"로 실행하면
+프로젝트 목록(🟢 켜짐, ⚪️ 꺼짐)이 뜨고, 고른 뒤 8시간/12시간/24시간/끌 때까지/끄기 중 하나를
+누른다. 앱은 위 `status`와 `unattended on|off` 명령만 실행한다. 설치와 갱신:
+
+```sh
+sh Tools/unity-mcp-router/scripts/install-unattended-app.sh
+```
+
+`~/Applications/Unity 무인 모드.app`이 만들어진다(macOS 기본 `osacompile`, 내려받는 것 없음).
+스크립트(`scripts/unattended-toggle.jxa.js`)를 고치면 다시 실행한다. router 설치와는 별개다.
+
+- `--for-min`은 1~10080분(7일)이며 지나면 스스로 꺼진다. 없으면 끌 때까지 켜져 있다.
+- 현재 상태는 `status`의 `projects[].unattended`(`enabled`, `since`, `until`)로 본다.
+- 상태 파일을 읽을 수 없으면 어떤 프로젝트도 무인 모드로 보지 않고 `broker.log`에 경고를 남긴다.
+
+켜져 있는 동안 일반 agent session은 `unity_router_operation_release {operationId}`로 그
+프로젝트의 `RUNNING` 또는 `UNKNOWN_OUTCOME` operation을 직접 놓을 수 있다. 판단은 agent의 말이
+아니라 broker가 직접 읽은 상태로 한다.
+
+1. `editor_status`가 정확한 project path, `ready`, compile/import/domain reload 없음, Play Mode
+   정지를 보여야 한다.
+2. 그 operation의 status tool(`test_status`, `build_status` 등)이 끝났다고 직접 말해야 한다.
+   진행 중(`OPERATION_STATUS_ACTIVE`)은 물론이고 읽을 수 없는 답, 조회 실패, Pipeline의
+   `Test run failed: ...`처럼 실행이 끝났는지 증명하지 못하는 답
+   (`OPERATION_STATUS_UNREADABLE`, `OPERATION_STATUS_UNAVAILABLE`)도 쉬는 상태로 보지 않는다.
+3. Editor는 쉬고 있는데 테스트 실행의 status가 끝났다고 말하지 않으면(시작되지 못한 실행이 요청
+   파일을 남겨 `running`으로 남은 경우 등) broker가 그 operation의 cancel tool(`test_cancel`)을
+   한 번 보내고 status가 멈추기를 최대 15초 기다린다. 취소는 그 operation이 아직 잠겨 있고 같은
+   실행을 추적 중이며 무인 모드가 켜져 있을 때만 나간다. 테스트가 아닌 operation은 취소하지 않는다.
+4. 3초 뒤 같은 조건을 한 번 더 확인한 다음 operation을 `abandoned`로 resolve한다. 취소로 tracker가
+   먼저 끝냈다면 record는 `COMPLETED`(또는 전달이 불확실했던 실행이면 `abandoned`)로 남는다.
+   확인하는 동안 무인 모드가 꺼지거나 만료되면 잠금은 그대로 둔다.
+
+조건이 맞지 않으면 `EDITOR_NOT_AT_REST`와 `blockers`를 반환하고 잠금은 그대로 둔다. 다만 3의
+취소가 이미 나간 뒤에 조건이 깨질 수 있으므로(취소 직후 compile 시작 등) 응답의 `cancelledRun`과
+`operation status`의 현재 state를 함께 본다. 그 밖의
+거부: `UNATTENDED_MODE_OFF`(스위치가 꺼짐), `OPERATION_NOT_LOCKED`, `RELEASE_NOT_SUPPORTED`
+(Editor handoff의 내부 record를 포함한 `unity_router_*` 자체 operation), `RELEASE_TURN_HELD_ELSEWHERE`(다른 session이 그 프로젝트의
+validation turn을 쥐고 있음), `RELEASE_IN_PROGRESS`, `BROKER_DRAINING`. 해제는 `broker.log`에
+`operation released in unattended mode` 경고로 남는다.
+
+한계:
+
+- 해제된 operation의 결과는 알 수 없는 것으로 남는다. 결과가 필요하면 다시 실행한다.
+- 실제로 돌고 있는 EditMode 테스트는 `editor_status`로 쉬는 Editor와 구분되지 않는다. 그런
+  실행에 release를 부르면 status는 `cancelled`가 되지만 Unity는 남은 테스트를 끝까지 돌린다.
+  그래서 status가 실행에 걸릴 만한 시간보다 오래 멈춰 있을 때만 쓴다.
+- Editor가 열려 있고 응답해야 한다. 닫혔거나 멈춘 Editor의 잠금과, 버려진 validation turn의
+  회수는 이 기능의 범위가 아니다(위 `UNKNOWN_OUTCOME` 절차와 workspace resolve를 쓴다).
+- admin CLI는 같은 계정의 모든 process가 실행할 수 있으므로 agent가 스위치를 켜는 것을 기술적으로
+  막지는 않는다. `AGENTS.md`의 규칙(사용자가 말했을 때만)이 경계다.
+
 ### Editor handoff blocker 또는 `WAITING_MANUAL_CLOSE`
 
 - `WAITING_MANUAL_CLOSE`는 장애가 아니다. 사용자가 Unity의 정상 Close와 필요한 저장 결정을

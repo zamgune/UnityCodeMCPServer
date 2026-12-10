@@ -41,6 +41,10 @@ const projectPath = projectIndex >= 0 ? path.resolve(argv[projectIndex + 1]) : n
 const asyncStatusFile = stateFile
   ? `${stateFile}.${Buffer.from(projectPath ?? 'none').toString('hex').slice(-24)}.async.json`
   : null;
+// What the Editor says about itself, when a test writes it here.
+const editorStatusFile = stateFile
+  ? `${stateFile}.${Buffer.from(projectPath ?? 'none').toString('hex').slice(-24)}.editor.json`
+  : null;
 record('spawn', { projectPath });
 if (process.env.FAKE_UNITY_IGNORE_STDIN_EOF === '1') setInterval(() => {}, 1_000);
 
@@ -515,6 +519,14 @@ async function handle(message) {
   if (name === 'editor_status' && process.env.FAKE_UNITY_HANDOFF_STATUS_UNAVAILABLE === '1') {
     const status = { status: 'ready', projectPath, playMode: 'stopped' };
     record('call-end', { id: message.id, name, projectPath, fallback: true });
+    toolResult(message.id, JSON.stringify(status), status);
+    return;
+  }
+  if (name === 'editor_status' && editorStatusFile && existsSync(editorStatusFile)) {
+    const { delayMs, ...said } = JSON.parse(readFileSync(editorStatusFile, 'utf8'));
+    if (Number.isFinite(delayMs)) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const status = { projectPath, ...said };
+    record('call-end', { id: message.id, name, projectPath, status: status.status });
     toolResult(message.id, JSON.stringify(status), status);
     return;
   }

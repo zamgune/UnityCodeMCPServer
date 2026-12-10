@@ -311,6 +311,29 @@ test('broker-admin forwards only the confirmed canonical workspace resolution sh
   assert.equal(attaches.length, 1);
 });
 
+test('broker-admin forwards only the bounded unattended on and off shapes', async (t) => {
+  const { config, attaches, calls } = await toolCaptureFixture(t);
+  const internal = ['--runtime-root', ROOT, '--config', config];
+  for (const argv of [
+    ['unattended', 'on', 'fixture'],
+    ['unattended', 'on', 'fixture', '--for-min', '480'],
+    ['unattended', 'off', 'fixture'],
+  ]) {
+    const result = await runAdmin([...argv, ...internal]);
+    assert.equal(result.status, 0, `${argv.join(' ')}\n${result.stderr}\n${result.stdout}`);
+    const payload = JSON.parse(result.stdout.trim());
+    assert.equal(payload.command, 'unattended');
+    assert.equal(payload.action, argv[1]);
+  }
+  assert.deepEqual(calls, [
+    { name: 'unity_router_unattended', arguments: { project: 'fixture', enabled: true } },
+    { name: 'unity_router_unattended', arguments: { project: 'fixture', enabled: true, forMin: 480 } },
+    { name: 'unity_router_unattended', arguments: { project: 'fixture', enabled: false } },
+  ]);
+  assert.equal(attaches.length, 3);
+  assert.ok(attaches.every((attach) => typeof attach.adminToken === 'string' && attach.adminToken.length > 0));
+});
+
 test('broker-admin rejects malformed UUIDs, broader resolutions, pass-through, and reordered operation argv', () => {
   const internal = ['--runtime-root', ROOT, '--config', '/not/read/for/rejected-argv.json'];
   const rejected = [
@@ -323,6 +346,17 @@ test('broker-admin rejects malformed UUIDs, broader resolutions, pass-through, a
     ['workspace', 'resolve', OPERATION_ID, '--confirm', '--confirm', ...internal],
     ['workspace', 'status', OPERATION_ID, '--confirm', ...internal],
     ['workspace', 'resolve', OPERATION_ID, '--confirm', '--config', '/tmp/config', '--runtime-root', ROOT],
+    ['unattended', ...internal],
+    ['unattended', 'on', ...internal],
+    ['unattended', 'status', 'fixture', ...internal],
+    ['unattended', 'on', '../fixture', ...internal],
+    ['unattended', 'on', 'fixture', '--for-min', ...internal],
+    ['unattended', 'on', 'fixture', '--for-min', '0', ...internal],
+    ['unattended', 'on', 'fixture', '--for-min', '10081', ...internal],
+    ['unattended', 'on', 'fixture', '--for-min', '1\n', ...internal],
+    ['unattended', 'on', 'fixture\n', ...internal],
+    ['unattended', 'off', 'fixture', '--for-min', '480', ...internal],
+    ['unattended', 'on', 'fixture', ...internal, '--for-min', '480'],
     ['editor', ...internal],
     ['editor', 'use', ...internal],
     ['editor', 'status', 'op-1', ...internal],

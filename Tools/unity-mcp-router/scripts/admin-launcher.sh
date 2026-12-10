@@ -91,6 +91,9 @@ EDITOR_ACTION=
 EDITOR_SUBJECT=
 WORKSPACE_ACTION=
 WORKSPACE_TOKEN=
+UNATTENDED_ACTION=
+UNATTENDED_PROJECT=
+UNATTENDED_FOR_MIN=
 case "$COMMAND" in
   status|doctor|drain|resume)
     shift
@@ -172,6 +175,36 @@ case "$COMMAND" in
       exit 64
     }
     ;;
+  unattended)
+    [ "$#" -eq 3 ] || [ "$#" -eq 5 ] || {
+      printf 'unity-mcp-admin: unattended requires on PROJECT [--for-min N] or off PROJECT\n' >&2
+      exit 64
+    }
+    UNATTENDED_ACTION=$2
+    UNATTENDED_PROJECT=$3
+    case "$UNATTENDED_ACTION" in
+      on|off) ;;
+      *)
+        printf 'unity-mcp-admin: rejected unattended action: %s\n' "$UNATTENDED_ACTION" >&2
+        exit 64
+        ;;
+    esac
+    case "$UNATTENDED_PROJECT" in
+      ''|-*|*/*|*[!A-Za-z0-9._-]*)
+        printf 'unity-mcp-admin: project alias contains rejected characters\n' >&2
+        exit 64
+        ;;
+    esac
+    if [ "$#" -eq 5 ]; then
+      [ "$UNATTENDED_ACTION" = on ] && [ "$4" = --for-min ] || {
+        printf 'unity-mcp-admin: unattended arguments are rejected\n' >&2
+        exit 64
+      }
+      case "$5" in ''|0*|*[!0-9]*) printf 'unity-mcp-admin: minutes must be a positive integer\n' >&2; exit 64 ;; esac
+      [ "${#5}" -le 5 ] && [ "$5" -le 10080 ] || { printf 'unity-mcp-admin: minutes must be 1..10080\n' >&2; exit 64; }
+      UNATTENDED_FOR_MIN=$5
+    fi
+    ;;
   *)
     printf 'unity-mcp-admin: rejected command: %s\n' "$COMMAND" >&2
     exit 64
@@ -208,6 +241,14 @@ if [ "$COMMAND" = operation ]; then
 fi
 if [ "$COMMAND" = workspace ]; then
   exec "$NODE_BIN" "$SELF_DIR/broker-admin.mjs" workspace "$WORKSPACE_ACTION" "$WORKSPACE_TOKEN" --confirm \
+    --runtime-root "$RELEASE_DIR" --config "$SELF_DIR/config.json"
+fi
+if [ "$COMMAND" = unattended ]; then
+  if [ -n "$UNATTENDED_FOR_MIN" ]; then
+    exec "$NODE_BIN" "$SELF_DIR/broker-admin.mjs" unattended on "$UNATTENDED_PROJECT" --for-min "$UNATTENDED_FOR_MIN" \
+      --runtime-root "$RELEASE_DIR" --config "$SELF_DIR/config.json"
+  fi
+  exec "$NODE_BIN" "$SELF_DIR/broker-admin.mjs" unattended "$UNATTENDED_ACTION" "$UNATTENDED_PROJECT" \
     --runtime-root "$RELEASE_DIR" --config "$SELF_DIR/config.json"
 fi
 if [ -n "$TIMEOUT_ARGS" ]; then
