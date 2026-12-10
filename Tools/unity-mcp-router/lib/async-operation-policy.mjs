@@ -1,7 +1,23 @@
 const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], exclusive: true });
 const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], exclusive: true });
 const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'] });
-const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'] });
+// Unity CLI 1.0 answers test_status for a finished run that Pipeline judges
+// unsuccessful with a plain error sentence and no status field. These are the
+// sentences of Pipeline 1.0.1's TestRunVerdict.JudgeStatus that say the run
+// itself ended; a run that is still going, or an Editor that cannot be
+// reached, never produces them.
+const TEST_FINISHED_TEXT = Object.freeze([
+  /\b\d+ of \d+ tests failed\b/,
+  /\bNo selected tests found\./,
+  /\bThe test run was cancelled\./,
+]);
+// Pipeline's `error` status ("Test run failed: ...") ends the status, not
+// necessarily the run: it is also what a synchronous run interrupted by a
+// domain reload leaves behind while the Editor may still be running the tests.
+// Only the tracker of a lost call reads this sentence, and then as an end it
+// cannot trust. Every other tracker keeps waiting on it, as it always did.
+const TEST_ERRORED_TEXT = Object.freeze([/\bTest run failed: /]);
+const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'], terminalText: TEST_FINISHED_TEXT });
 const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
 
 // Exact wire names, not a request-rewriting layer. Keep the pre-0.9 names for
@@ -108,6 +124,15 @@ export function responseStatuses(response) {
   return statuses;
 }
 
+function responseText(response) {
+  const parts = [];
+  if (typeof response?.error?.message === 'string') parts.push(response.error.message);
+  for (const item of Array.isArray(response?.result?.content) ? response.result.content : []) {
+    if (item?.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+  }
+  return parts.join('\n');
+}
+
 export function asyncSpecFor(toolName, args = {}) {
   const spec = Object.hasOwn(SPECS, toolName) ? SPECS[toolName] : null;
   if (!spec || (spec.when && !spec.when(args))) return null;
@@ -116,6 +141,9 @@ export function asyncSpecFor(toolName, args = {}) {
     statusTool: spec.statusTool,
     active: Object.freeze([...spec.active]),
     terminal: Object.freeze([...spec.terminal]),
+    terminalText: spec.terminalText ?? Object.freeze([]),
+    erroredStatuses: Object.freeze([]),
+    erroredText: Object.freeze([]),
     exclusive: spec.exclusive === true,
     assumeActiveOnSuccess: spec.assumeActiveOnSuccess === true,
     allowedMutations: Object.freeze([...(spec.allowedMutations ?? [])]),
@@ -130,12 +158,35 @@ export function isBuildTool(toolName) {
   return toolName === 'build' || toolName === 'build_run';
 }
 
+export function isTestRunTool(toolName) {
+  return toolName === 'run_tests' || toolName === 'test_run';
+}
+
 // RUNNING journal entries already prove an async dispatch. Arguments are not
 // persisted, so reconstruct only the known trigger's own async flag.
 export function asyncSpecForRecovery(toolName) {
   return asyncSpecFor(toolName, toolName === 'test_run'
     ? { 'async-tests': true }
     : toolName === 'run_tests' ? { async_tests: true } : {});
+}
+
+// A test call the router stopped waiting for is still a test run inside the
+// Editor, whatever its own async flag said: Unity CLI 1.0 keeps the call open
+// until the run ends either way. Only tests are followed like this; a build
+// cannot be told apart from an earlier one without the buildId its lost
+// response carried.
+//
+// With the call's own answer lost, the status tool is the only witness of how
+// the run ended, so this spec also names the ends that do not prove it did.
+export function asyncSpecForInterruptedCall(toolName) {
+  if (!isTestRunTool(toolName)) return null;
+  const spec = asyncSpecForRecovery(toolName);
+  return Object.freeze({
+    ...spec,
+    terminalText: Object.freeze([...spec.terminalText, ...TEST_ERRORED_TEXT]),
+    erroredStatuses: Object.freeze(['error']),
+    erroredText: TEST_ERRORED_TEXT,
+  });
 }
 
 export function responseStartsAsync(spec, response) {
@@ -146,10 +197,31 @@ export function responseStartsAsync(spec, response) {
   return spec.assumeActiveOnSuccess;
 }
 
+// The status tool itself says the operation is in progress right now.
+export function responseIsActive(spec, response) {
+  if (!spec || response?.error || response?.result?.isError === true) return false;
+  const statuses = responseStatuses(response);
+  if ([...statuses].some((status) => spec.terminal.includes(status))) return false;
+  return [...statuses].some((status) => spec.active.includes(status));
+}
+
 export function responseIsTerminal(spec, response) {
   if (!spec) return false;
   const statuses = responseStatuses(response);
-  return [...statuses].some((status) => spec.terminal.includes(status));
+  if ([...statuses].some((status) => spec.terminal.includes(status))) return true;
+  if (spec.terminalText.length === 0) return false;
+  const text = responseText(response);
+  return spec.terminalText.some((pattern) => pattern.test(text));
+}
+
+// A terminal status that does not say how the operation itself ended.
+export function responseIsErroredTerminal(spec, response) {
+  if (!spec) return false;
+  const statuses = responseStatuses(response);
+  if (spec.erroredStatuses.some((status) => statuses.has(status))) return true;
+  if (spec.erroredText.length === 0) return false;
+  const text = responseText(response);
+  return spec.erroredText.some((pattern) => pattern.test(text));
 }
 
 export function isSuccessfulRecompileCompletion(response) {

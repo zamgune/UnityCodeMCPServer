@@ -4,7 +4,11 @@ import test from 'node:test';
 import {
   asyncCorrelationFor,
   asyncSpecFor,
+  asyncSpecForInterruptedCall,
+  asyncSpecForRecovery,
   isSuccessfulRecompileCompletion,
+  responseIsActive,
+  responseIsErroredTerminal,
   responseIsTerminal,
   responseMatchesAsyncCorrelation,
   responseStartsAsync,
@@ -82,4 +86,83 @@ test('fails closed for non-successful, incomplete, conflicting, malformed, or tr
   assert.equal(isSuccessfulRecompileCompletion({ transportFailure: true, result: result }), false);
   assert.equal(isSuccessfulRecompileCompletion({ error: { message: 'offline' }, result: result }), false);
   assert.equal(isSuccessfulRecompileCompletion({ result: { isError: true, structuredContent: result } }), false);
+});
+
+test('only a test call is followed after the router stops waiting for it', () => {
+  for (const tool of ['test_run', 'run_tests']) {
+    const spec = asyncSpecForInterruptedCall(tool);
+    assert.equal(spec.statusTool, 'test_status');
+    assert.equal(spec.triggerTool, tool);
+  }
+  for (const tool of ['build_run', 'script_recompile', 'package_add', 'script_eval']) {
+    assert.equal(asyncSpecForInterruptedCall(tool), null);
+  }
+});
+
+test('a finished test run reported as Pipeline error text is terminal; an unreachable Editor is not', () => {
+  const errorText = (text) => ({ result: { content: [{ type: 'text', text }], isError: true } });
+  for (const spec of [asyncSpecFor('test_run', { 'async-tests': true }), asyncSpecForInterruptedCall('test_run')]) {
+    for (const text of [
+      'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 6 of 194 tests failed: A.B, A.C',
+      'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 1 of 3 tests failed (no test names reported, likely a fixture setup failure)',
+      'Error: Pipeline server returned 400 Bad Request: Parameter Validation Failed. No selected tests found.',
+      'Error: The test run was cancelled.',
+    ]) {
+      assert.equal(responseIsTerminal(spec, errorText(text)), true, text);
+      assert.equal(responseIsActive(spec, errorText(text)), false, text);
+    }
+  }
+  const spec = asyncSpecForInterruptedCall('test_run');
+  for (const response of [
+    errorText("Error: Pipeline command 'test_status' timed out after 60000ms"),
+    errorText('Error: Cannot connect to Unity Editor Pipeline server at 127.0.0.1:7800. Make sure Unity Editor is running with the Pipeline package installed.'),
+    errorText("Error: Failed to execute command 'test_status': Network error: An error occurred while sending the request."),
+    { transportFailure: true, dispatched: true, error: { code: -32071, message: 'Timed out after 300s waiting for tools/call on project "A".' } },
+  ]) {
+    assert.equal(responseIsTerminal(spec, response), false);
+    assert.equal(responseIsActive(spec, response), false);
+  }
+  // The sentences belong to tests only.
+  assert.equal(responseIsTerminal(asyncSpecFor('build_run'), errorText('2 of 9 tests failed: A.B')), false);
+});
+
+test('a status counts as in progress only when it says so itself', () => {
+  const spec = asyncSpecFor('run_tests', { async_tests: true });
+  const text = (value) => ({ result: { content: [{ type: 'text', text: JSON.stringify(value) }] } });
+  assert.equal(responseIsActive(spec, text({ status: 'running' })), true);
+  assert.equal(responseIsActive(spec, text({ status: 'running', isRunning: false })), true);
+  assert.equal(responseIsActive(spec, text({ status: 'completed', summary: { total: 1 } })), false);
+  assert.equal(responseIsActive(spec, text({ status: 'no_tests', message: 'No test run in progress' })), false);
+  assert.equal(responseIsActive(spec, text({ status: 'idle' })), false);
+  assert.equal(responseIsActive(spec, { result: { content: [{ type: 'text', text: '{"status":"running"}' }], isError: true } }), false);
+  assert.equal(responseIsActive(null, text({ status: 'running' })), false);
+});
+
+test('only the spec of a lost test call reads an errored end, and as one that does not say the run ended', () => {
+  const lostCall = asyncSpecForInterruptedCall('test_run');
+  const erroredText = { result: { content: [{ type: 'text', text: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. Test run failed: A domain reload interrupted a synchronous test_run' }], isError: true } };
+  const erroredStatus = { result: { content: [{ type: 'text', text: '{"status":"error","message":"Tests did not complete"}' }] } };
+  for (const response of [erroredText, erroredStatus]) {
+    assert.equal(responseIsTerminal(lostCall, response), true);
+    assert.equal(responseIsErroredTerminal(lostCall, response), true);
+  }
+  for (const response of [
+    { result: { content: [{ type: 'text', text: '{"status":"completed","summary":{"total":3,"failed":0}}' }] } },
+    { result: { content: [{ type: 'text', text: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 2 of 9 tests failed: A.B, A.C' }], isError: true } },
+    { result: { content: [{ type: 'text', text: '{"status":"cancelled","message":"Test run cancelled."}' }] } },
+    { result: { content: [{ type: 'text', text: '{"status":"running"}' }] } },
+  ]) {
+    assert.equal(responseIsErroredTerminal(lostCall, response), false);
+  }
+
+  // A run tracked from its own answer, or recovered after a restart, is judged
+  // as before: the sentence is not an end, the status field is an ordinary one.
+  for (const spec of [asyncSpecFor('test_run', { 'async-tests': true }), asyncSpecFor('run_tests', { async_tests: true }), asyncSpecForRecovery('test_run')]) {
+    assert.equal(responseIsTerminal(spec, erroredText), false);
+    assert.equal(responseIsTerminal(spec, erroredStatus), true);
+    assert.equal(responseIsErroredTerminal(spec, erroredText), false);
+    assert.equal(responseIsErroredTerminal(spec, erroredStatus), false);
+  }
+  assert.equal(responseIsErroredTerminal(asyncSpecFor('build_run'), { result: { structuredContent: { status: 'error' } } }), false);
+  assert.equal(responseIsErroredTerminal(null, erroredText), false);
 });
