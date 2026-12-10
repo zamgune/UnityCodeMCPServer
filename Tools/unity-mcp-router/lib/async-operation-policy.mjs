@@ -3,19 +3,21 @@ const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'f
 const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'] });
 // Unity CLI 1.0 answers test_status for a finished run that Pipeline judges
 // unsuccessful with a plain error sentence and no status field. These are the
-// sentences of Pipeline 1.0.1's TestRunVerdict.JudgeStatus; a run that is still
-// going, or an Editor that cannot be reached, never produces them.
-// Pipeline's `error` status ("Test run failed: ...") ends the status, not
-// necessarily the run: it is also what a synchronous run interrupted by a
-// domain reload leaves behind while the Editor may still be running the tests.
-const TEST_ERRORED_TEXT = Object.freeze([/\bTest run failed: /]);
-const TEST_TERMINAL_TEXT = Object.freeze([
+// sentences of Pipeline 1.0.1's TestRunVerdict.JudgeStatus that say the run
+// itself ended; a run that is still going, or an Editor that cannot be
+// reached, never produces them.
+const TEST_FINISHED_TEXT = Object.freeze([
   /\b\d+ of \d+ tests failed\b/,
   /\bNo selected tests found\./,
   /\bThe test run was cancelled\./,
-  ...TEST_ERRORED_TEXT,
 ]);
-const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'], terminalText: TEST_TERMINAL_TEXT, erroredStatuses: ['error'], erroredText: TEST_ERRORED_TEXT });
+// Pipeline's `error` status ("Test run failed: ...") ends the status, not
+// necessarily the run: it is also what a synchronous run interrupted by a
+// domain reload leaves behind while the Editor may still be running the tests.
+// Only the tracker of a lost call reads this sentence, and then as an end it
+// cannot trust. Every other tracker keeps waiting on it, as it always did.
+const TEST_ERRORED_TEXT = Object.freeze([/\bTest run failed: /]);
+const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'], terminalText: TEST_FINISHED_TEXT });
 const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
 
 // Exact wire names, not a request-rewriting layer. Keep the pre-0.9 names for
@@ -140,8 +142,8 @@ export function asyncSpecFor(toolName, args = {}) {
     active: Object.freeze([...spec.active]),
     terminal: Object.freeze([...spec.terminal]),
     terminalText: spec.terminalText ?? Object.freeze([]),
-    erroredStatuses: Object.freeze([...(spec.erroredStatuses ?? [])]),
-    erroredText: spec.erroredText ?? Object.freeze([]),
+    erroredStatuses: Object.freeze([]),
+    erroredText: Object.freeze([]),
     exclusive: spec.exclusive === true,
     assumeActiveOnSuccess: spec.assumeActiveOnSuccess === true,
     allowedMutations: Object.freeze([...(spec.allowedMutations ?? [])]),
@@ -173,8 +175,18 @@ export function asyncSpecForRecovery(toolName) {
 // until the run ends either way. Only tests are followed like this; a build
 // cannot be told apart from an earlier one without the buildId its lost
 // response carried.
+//
+// With the call's own answer lost, the status tool is the only witness of how
+// the run ended, so this spec also names the ends that do not prove it did.
 export function asyncSpecForInterruptedCall(toolName) {
-  return isTestRunTool(toolName) ? asyncSpecForRecovery(toolName) : null;
+  if (!isTestRunTool(toolName)) return null;
+  const spec = asyncSpecForRecovery(toolName);
+  return Object.freeze({
+    ...spec,
+    terminalText: Object.freeze([...spec.terminalText, ...TEST_ERRORED_TEXT]),
+    erroredStatuses: Object.freeze(['error']),
+    erroredText: TEST_ERRORED_TEXT,
+  });
 }
 
 export function responseStartsAsync(spec, response) {

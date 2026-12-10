@@ -356,6 +356,11 @@ async function handle(message) {
     // A held run belongs to the Editor, not to this process: it ends at a time,
     // whichever fake process is asked afterwards.
     if (Number.isFinite(status.endsAt)) status = Date.now() < status.endsAt ? { status: 'running' } : status.final;
+    if (status.hang === true) {
+      // An Editor whose main thread is busy: the status call gets no answer.
+      record('call-end', { id: message.id, name, projectPath, status: 'hang' });
+      return;
+    }
     if (typeof status.errorText === 'string') {
       record('call-end', { id: message.id, name, projectPath, status: 'error-text' });
       result(message.id, { content: [{ type: 'text', text: status.errorText }], isError: true });
@@ -477,7 +482,7 @@ async function handle(message) {
     const running = { status: 'running' };
     if (asyncStatusFile) writeFileSync(asyncStatusFile, JSON.stringify(running));
     asyncTimer = setTimeout(() => {
-      if (asyncStatusFile) writeFileSync(asyncStatusFile, JSON.stringify({ status: 'completed', result: 'Passed' }));
+      if (asyncStatusFile) writeFileSync(asyncStatusFile, JSON.stringify(args.finalStatus ?? { status: 'completed', result: 'Passed' }));
       record('async-complete', { name, projectPath, marker: args.marker });
     }, delayMs);
     record('call-end', { id: message.id, name, projectPath, marker: args.marker });

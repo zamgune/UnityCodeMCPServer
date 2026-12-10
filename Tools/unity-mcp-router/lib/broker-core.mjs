@@ -45,8 +45,9 @@ const DELIVERY_ACK_TIMEOUT_MS = 5_000;
 // Editor main thread makes each status call take a minute.
 const ASYNC_START_CONFIRM_MS = 120_000;
 // The status asked just before a test run is dispatched answers in well under
-// a second from a responsive Editor.
-const ASYNC_BASELINE_TIMEOUT_MS = 15_000;
+// a second from a responsive Editor. The wait comes out of the run's own call
+// limit, so it is kept short.
+const ASYNC_BASELINE_TIMEOUT_MS = 5_000;
 const TOOL_CATALOG_RECOVERY_GRACE_MS = 10_000;
 const TOOL_CATALOG_RECOVERY_POLL_MS = 200;
 const LIFECYCLE_CATALOG_PROOF_TIMEOUT_MS = 2_000;
@@ -445,9 +446,11 @@ export class BrokerCore {
     toolCatalogRecoveryPollMs = TOOL_CATALOG_RECOVERY_POLL_MS,
     workspaceSweepIntervalMs = 30_000,
     asyncStartConfirmMs = ASYNC_START_CONFIRM_MS,
+    asyncBaselineTimeoutMs = ASYNC_BASELINE_TIMEOUT_MS,
   }) {
     this.config = config;
     this.asyncStartConfirmMs = asyncStartConfirmMs;
+    this.asyncBaselineTimeoutMs = asyncBaselineTimeoutMs;
     this.journal = journal;
     this.workspaceStore = workspaceStore;
     this.logger = logger.child({ brokerId, brokerPid: process.pid });
@@ -1264,7 +1267,7 @@ export class BrokerCore {
           const baseline = await child.request(
             'tools/call',
             { name: followSpec.statusTool, arguments: {} },
-            Math.min(ASYNC_BASELINE_TIMEOUT_MS, remainingMs()),
+            Math.min(this.asyncBaselineTimeoutMs, remainingMs()),
             {
               protocolVersion: connection.protocolVersion,
               clientInfo: connection.clientInfo,
@@ -1423,7 +1426,6 @@ export class BrokerCore {
                 identity,
                 deliveryUncertain: !operation.deliveryAcknowledged,
                 startUnconfirmed: true,
-                callLost: true,
               });
               this.logger.info('following a test run that outlived its call', {
                 project: operation.projectName,
@@ -3550,7 +3552,6 @@ export class BrokerCore {
     recovered = false,
     deliveryUncertain = false,
     startUnconfirmed = false,
-    callLost = false,
   }) {
     const prior = this.asyncByProject.get(project.key);
     if (prior && prior.operationId !== operation.operationId) {
@@ -3582,9 +3583,6 @@ export class BrokerCore {
       // shown yet that the operation really began.
       startUnconfirmed,
       startConfirmDeadlineAt: startUnconfirmed ? Date.now() + this.asyncStartConfirmMs : null,
-      // The trigger's own answer never arrived, so the status tool is the only
-      // witness of how the operation ended.
-      callLost,
       outcomeUnknown: false,
       terminalObserved: false,
       recompileListChangedEpochAtDispatch: operation.recompileListChangedEpochAtDispatch
@@ -3613,9 +3611,10 @@ export class BrokerCore {
 
   // With the trigger's answer lost, a status that ended in an error is not proof
   // that the operation ended: Pipeline reports a run it lost track of that way
-  // while the Editor may still be running it. Keep the project fenced.
+  // while the Editor may still be running it. Keep the project fenced. Only
+  // the spec of a lost call names such ends.
   #distrustErroredEnd(tracker, response) {
-    if (!tracker.callLost || !responseIsErroredTerminal(tracker.spec, response)) return;
+    if (!responseIsErroredTerminal(tracker.spec, response)) return;
     tracker.outcomeUnknown = true;
     this.logger.warn('followed operation ended in an error status; fencing the project', {
       operationId: tracker.operationId,

@@ -5,6 +5,7 @@ import {
   asyncCorrelationFor,
   asyncSpecFor,
   asyncSpecForInterruptedCall,
+  asyncSpecForRecovery,
   isSuccessfulRecompileCompletion,
   responseIsActive,
   responseIsErroredTerminal,
@@ -99,18 +100,19 @@ test('only a test call is followed after the router stops waiting for it', () =>
 });
 
 test('a finished test run reported as Pipeline error text is terminal; an unreachable Editor is not', () => {
-  const spec = asyncSpecFor('test_run', { 'async-tests': true });
   const errorText = (text) => ({ result: { content: [{ type: 'text', text }], isError: true } });
-  for (const text of [
-    'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 6 of 194 tests failed: A.B, A.C',
-    'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 1 of 3 tests failed (no test names reported, likely a fixture setup failure)',
-    'Error: Pipeline server returned 400 Bad Request: Parameter Validation Failed. No selected tests found.',
-    'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. Test run failed: Tests did not complete',
-    'Error: The test run was cancelled.',
-  ]) {
-    assert.equal(responseIsTerminal(spec, errorText(text)), true, text);
-    assert.equal(responseIsActive(spec, errorText(text)), false, text);
+  for (const spec of [asyncSpecFor('test_run', { 'async-tests': true }), asyncSpecForInterruptedCall('test_run')]) {
+    for (const text of [
+      'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 6 of 194 tests failed: A.B, A.C',
+      'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 1 of 3 tests failed (no test names reported, likely a fixture setup failure)',
+      'Error: Pipeline server returned 400 Bad Request: Parameter Validation Failed. No selected tests found.',
+      'Error: The test run was cancelled.',
+    ]) {
+      assert.equal(responseIsTerminal(spec, errorText(text)), true, text);
+      assert.equal(responseIsActive(spec, errorText(text)), false, text);
+    }
   }
+  const spec = asyncSpecForInterruptedCall('test_run');
   for (const response of [
     errorText("Error: Pipeline command 'test_status' timed out after 60000ms"),
     errorText('Error: Cannot connect to Unity Editor Pipeline server at 127.0.0.1:7800. Make sure Unity Editor is running with the Pipeline package installed.'),
@@ -136,15 +138,13 @@ test('a status counts as in progress only when it says so itself', () => {
   assert.equal(responseIsActive(null, text({ status: 'running' })), false);
 });
 
-test('a test status that ended in an error is terminal but does not say the run ended', () => {
-  const spec = asyncSpecFor('test_run', { 'async-tests': true });
-  const errored = [
-    { result: { content: [{ type: 'text', text: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. Test run failed: A domain reload interrupted a synchronous test_run' }], isError: true } },
-    { result: { content: [{ type: 'text', text: '{"status":"error","message":"Tests did not complete"}' }] } },
-  ];
-  for (const response of errored) {
-    assert.equal(responseIsTerminal(spec, response), true);
-    assert.equal(responseIsErroredTerminal(spec, response), true);
+test('only the spec of a lost test call reads an errored end, and as one that does not say the run ended', () => {
+  const lostCall = asyncSpecForInterruptedCall('test_run');
+  const erroredText = { result: { content: [{ type: 'text', text: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. Test run failed: A domain reload interrupted a synchronous test_run' }], isError: true } };
+  const erroredStatus = { result: { content: [{ type: 'text', text: '{"status":"error","message":"Tests did not complete"}' }] } };
+  for (const response of [erroredText, erroredStatus]) {
+    assert.equal(responseIsTerminal(lostCall, response), true);
+    assert.equal(responseIsErroredTerminal(lostCall, response), true);
   }
   for (const response of [
     { result: { content: [{ type: 'text', text: '{"status":"completed","summary":{"total":3,"failed":0}}' }] } },
@@ -152,9 +152,17 @@ test('a test status that ended in an error is terminal but does not say the run 
     { result: { content: [{ type: 'text', text: '{"status":"cancelled","message":"Test run cancelled."}' }] } },
     { result: { content: [{ type: 'text', text: '{"status":"running"}' }] } },
   ]) {
-    assert.equal(responseIsErroredTerminal(spec, response), false);
+    assert.equal(responseIsErroredTerminal(lostCall, response), false);
   }
-  // Other operations keep treating their own error status as an ordinary end.
+
+  // A run tracked from its own answer, or recovered after a restart, is judged
+  // as before: the sentence is not an end, the status field is an ordinary one.
+  for (const spec of [asyncSpecFor('test_run', { 'async-tests': true }), asyncSpecFor('run_tests', { async_tests: true }), asyncSpecForRecovery('test_run')]) {
+    assert.equal(responseIsTerminal(spec, erroredText), false);
+    assert.equal(responseIsTerminal(spec, erroredStatus), true);
+    assert.equal(responseIsErroredTerminal(spec, erroredText), false);
+    assert.equal(responseIsErroredTerminal(spec, erroredStatus), false);
+  }
   assert.equal(responseIsErroredTerminal(asyncSpecFor('build_run'), { result: { structuredContent: { status: 'error' } } }), false);
-  assert.equal(responseIsErroredTerminal(null, errored[0]), false);
+  assert.equal(responseIsErroredTerminal(null, erroredText), false);
 });

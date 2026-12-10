@@ -19,7 +19,7 @@ async function waitUntil(predicate, timeoutMs = 5_000) {
   assert.fail('timed out waiting for fake Pipeline state');
 }
 
-async function fixture(t, recovered = null, { toolTimeoutSec, asyncStartConfirmMs, priorStatus } = {}) {
+async function fixture(t, recovered = null, { toolTimeoutSec, asyncStartConfirmMs, asyncBaselineTimeoutMs, priorStatus } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'pipeline-1-broker-'));
   const projectPath = path.join(root, 'A');
   await mkdir(path.join(projectPath, 'Assets'), { recursive: true });
@@ -45,12 +45,14 @@ async function fixture(t, recovered = null, { toolTimeoutSec, asyncStartConfirmM
     await journal.markRunning('recovered', recovered.status, recovered.correlation);
     await journal.close();
     journal = await OperationJournal.open(config.broker.journalFile);
-    await writeFile(statusFile, JSON.stringify({ status: 'completed', failed: false, errors: [], ...recovered.correlation }));
+    await writeFile(statusFile, JSON.stringify(recovered.fileStatus
+      ?? { status: 'completed', failed: false, errors: [], ...recovered.correlation }));
   }
   const core = new BrokerCore({ config, journal, toolRefreshIntervalMs: 0,
     env: { ...process.env, FAKE_UNITY_STATE_FILE: stateFile, FAKE_UNITY_VERSION: '1.0.1', FAKE_UNITY_GROUPED: '1' },
     processAuditor: async () => ({ ok: true, findings: [], editors: [] }),
     ...(asyncStartConfirmMs === undefined ? {} : { asyncStartConfirmMs }),
+    ...(asyncBaselineTimeoutMs === undefined ? {} : { asyncBaselineTimeoutMs }),
   });
   t.after(async () => { await core.close(); await rm(root, { recursive: true, force: true }); });
   const messages = [];
@@ -155,6 +157,13 @@ const EARLIER_RUN = { status: 'completed', result: 'Passed' };
 const UNREACHABLE = {
   errorText: 'Error: Cannot connect to Unity Editor Pipeline server at 127.0.0.1:7800. Make sure Unity Editor is running with the Pipeline package installed.',
 };
+const NO_ANSWER = { hang: true };
+const FAILED_RUN = {
+  errorText: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. 2 of 9 tests failed: A.B, A.C',
+};
+const ERRORED_RUN = {
+  errorText: 'Error: Pipeline server returned 400 Bad Request: Command Execution Failed. Test run failed: A domain reload interrupted a synchronous test_run, so its results could not be returned (the editor may still be running the tests; test_cancel stops them).',
+};
 const testRunStarts = async (h) => (await h.events())
   .filter((event) => event.kind === 'call-start' && event.wireName === 'test_run')
   .map((event) => event.marker);
@@ -230,9 +239,10 @@ test('a cut test call is not followed unless the status was at rest right before
     // An earlier run still in progress would confirm, and later finish, the wrong dispatch.
     ['an earlier run is still in progress', { status: 'running' }],
     ['the status before dispatch is unknown', UNREACHABLE],
+    ['the status before dispatch is not answered', NO_ANSWER],
   ]) {
     await t.test(name, async (t) => {
-      const h = await fixture(t, null, { toolTimeoutSec: 0.5, priorStatus });
+      const h = await fixture(t, null, { toolTimeoutSec: 0.5, asyncBaselineTimeoutMs: 300, priorStatus });
       await h.request('tools/list');
       const cut = await h.call('test_run', { 'async-tests': true, holdCall: true, neverStarts: true, delayMs: 20_000, marker: 'lost-run' });
       assert.equal(cut.result.isError, true);
@@ -288,4 +298,55 @@ test('a followed run that Pipeline ends in an error stays fenced: the Editor may
       assert.equal(h.core.leases.list().length, 0);
     });
   }
+});
+
+test('a status that is not answered before a test run costs only its short wait: the run still goes out once', async (t) => {
+  const h = await fixture(t, null, { toolTimeoutSec: 3, asyncBaselineTimeoutMs: 300, priorStatus: NO_ANSWER });
+  await h.request('tools/list');
+  const done = await h.call('test_run', { 'async-tests': true, holdCall: true, delayMs: 400, marker: 'within-limit' });
+  assert.notEqual(done.result.isError, true);
+  assert.equal(done.result.structuredContent.status, 'completed');
+  const id = readRouterOperationMeta(done.result).routerOperationId;
+  await waitUntil(() => h.journal.get(id).state === 'COMPLETED');
+  assert.equal(h.core.unknownByProject.size, 0);
+  assert.equal(h.core.asyncByProject.size, 0);
+  assert.equal(h.core.leases.list().length, 0);
+  assert.deepEqual(await testRunStarts(h), ['within-limit']);
+  assert.deepEqual((await statusAnswers(h)).slice(0, 1), ['hang']);
+});
+
+test('a test run tracked from its own answer or after a restart keeps waiting on Pipeline\'s error sentence', async (t) => {
+  // The fake Editor's record does not exist before its first call.
+  const erroredAnswers = async (h) => (await statusAnswers(h).catch(() => []))
+    .filter((status) => status === 'error-text').length;
+  await t.test('tracked from its own answer', async (t) => {
+    const h = await fixture(t);
+    await h.request('tools/list');
+    const started = await h.call('test_run', { 'async-tests': true, delayMs: 200, finalStatus: ERRORED_RUN, marker: 'native' });
+    const id = readRouterOperationMeta(started.result).routerOperationId;
+    assert.equal(h.journal.get(id).state, 'RUNNING');
+    await waitUntil(async () => (await erroredAnswers(h)) >= 2);
+    assert.equal(h.journal.get(id).state, 'RUNNING');
+    assert.equal(h.core.asyncByProject.size, 1);
+    assert.ok(h.core.leases.list().length > 0);
+
+    // A sentence that says the run itself ended still ends it.
+    await writeFile(h.statusFile, JSON.stringify(FAILED_RUN));
+    await waitUntil(() => h.journal.get(id).state === 'COMPLETED');
+    assert.equal(h.core.unknownByProject.size, 0);
+    assert.equal(h.core.leases.list().length, 0);
+  });
+
+  await t.test('recovered after a restart', async (t) => {
+    const h = await fixture(t, { trigger: 'test_run', status: 'test_status', fileStatus: ERRORED_RUN });
+    await waitUntil(async () => (await erroredAnswers(h)) >= 2);
+    assert.equal(h.journal.get('recovered').state, 'RUNNING');
+    assert.equal(h.core.asyncByProject.size, 1);
+    assert.equal(h.core.unknownByProject.size, 0);
+
+    await writeFile(h.statusFile, JSON.stringify(FAILED_RUN));
+    await waitUntil(() => h.journal.get('recovered').state === 'UNKNOWN_OUTCOME');
+    assert.equal(h.core.asyncByProject.size, 0);
+    assert.deepEqual([...h.core.unknownByProject.get(h.projectKey)], ['recovered']);
+  });
 });
