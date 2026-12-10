@@ -11,6 +11,7 @@
 //   unattended-switch --ui ADMIN
 
 import AppKit
+import Combine
 import SwiftUI
 
 let appTitle = "Unity 무인 모드"
@@ -217,6 +218,9 @@ final class SwitchBoard: ObservableObject {
     var enabled: Bool
     var until: Date?
     var busy = false
+    // The last switch failed and the router has not been read since: the row
+    // shows what was there before, which is not known to be what is there now.
+    var unsure = false
     var id: String { name }
   }
 
@@ -234,7 +238,7 @@ final class SwitchBoard: ObservableObject {
   private var loadedAt = Date.distantPast
   private var readAgain = false
   private var expiry: Task<Void, Never>?
-  private var dayChange: NSObjectProtocol?
+  private var dayChange: AnyCancellable?
 
   // Projects the user put out of sight in this app. The router knows nothing
   // of it, and a hidden project's switch works like any other.
@@ -246,11 +250,8 @@ final class SwitchBoard: ObservableObject {
     self.admin = admin
     hidden = Set(settings.stringArray(forKey: hiddenKey) ?? [])
     // "내일" is only right until midnight: draw the rows again when the day changes.
-    dayChange = NotificationCenter.default.addObserver(
-      forName: .NSCalendarDayChanged, object: nil, queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor in self?.objectWillChange.send() }
-    }
+    dayChange = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+      .sink { [weak self] _ in Task { @MainActor in self?.objectWillChange.send() } }
   }
 
   func setHidden(_ name: String, _ hide: Bool) {
@@ -273,6 +274,7 @@ final class SwitchBoard: ObservableObject {
     }
     guard !soon || Date().timeIntervalSince(loadedAt) > 2 else { return }
     loading = true
+    let began = Date()
     let admin = self.admin
     Task {
       let result = await inBackground { Result { try admin.projects() } }
@@ -286,7 +288,7 @@ final class SwitchBoard: ObservableObject {
       case .failure(let error):
         loadProblem = failureMessage(error)
       }
-      watchExpiry(askAgainIfDue: loadProblem == nil)
+      watchExpiry(after: loadProblem == nil ? nil : began)
       if readAgain {
         readAgain = false
         refresh()
@@ -310,10 +312,16 @@ final class SwitchBoard: ObservableObject {
     let current = Dictionary(states.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
     var next: [Row] = []
     for var row in rows {
-      guard let state = current[row.name] else { continue }
+      guard let state = current[row.name] else {
+        // Gone from the router; one whose command is still running stays
+        // until that command has answered.
+        if row.busy { next.append(row) }
+        continue
+      }
       if !row.busy {
         row.enabled = state.enabled
         row.until = state.until
+        row.unsure = false
       }
       next.append(row)
     }
@@ -342,10 +350,10 @@ final class SwitchBoard: ObservableObject {
         rows[index] = Row(name: name, enabled: state.enabled, until: state.until)
         watchExpiry()
       case .failure(let error):
-        rows[index] = Row(name: name, enabled: before.enabled, until: before.until)
+        // A lost answer does not prove the switch did not take: the row is
+        // not sure of itself until the router has been read.
+        rows[index] = Row(name: name, enabled: before.enabled, until: before.until, unsure: true)
         switchProblem = "\(name): \(failureMessage(error))"
-        // A lost answer does not prove the switch did not take: read what the
-        // router has now.
         watchExpiry()
         refresh()
       }
@@ -354,14 +362,16 @@ final class SwitchBoard: ObservableObject {
 
   // The router turns a timed project off by itself; ask again when the first
   // one is due, on a clock that keeps running while the Mac sleeps. One that
-  // was already due when its state arrived is asked about again shortly, but
-  // not after a read that failed: a router that is down is not asked in a loop.
-  private func watchExpiry(askAgainIfDue: Bool = true) {
+  // was already due when its state arrived is asked about again shortly.
+  // After a read that failed, only what was still ahead when that read began
+  // counts: each deadline gets one more try, and a router that is down is not
+  // asked in a loop.
+  private func watchExpiry(after failedRead: Date? = nil) {
     expiry?.cancel()
-    let now = Date()
-    let due = rows.compactMap { $0.enabled ? $0.until : nil }.filter { askAgainIfDue || $0 > now }
-    guard let next = due.min() else { return }
-    let wait = max(next.timeIntervalSince(now) + 1, 2)
+    let ahead = rows.compactMap { $0.enabled ? $0.until : nil }
+      .filter { until in failedRead.map { until > $0 } ?? true }
+    guard let next = ahead.min() else { return }
+    let wait = max(next.timeIntervalSinceNow + 1, 2)
     expiry = Task { [weak self] in
       try? await Task.sleep(for: .seconds(wait), clock: .continuous)
       if !Task.isCancelled { self?.refresh() }
@@ -461,6 +471,8 @@ struct SwitchList: View {
       Spacer(minLength: 8)
       if row.busy {
         ProgressView().controlSize(.small)
+      } else if row.unsure {
+        Text("확인 안 됨").font(.callout).foregroundStyle(.orange)
       } else if row.enabled {
         Text(untilText(row.until, now: Date())).font(.callout).foregroundStyle(.secondary)
       }

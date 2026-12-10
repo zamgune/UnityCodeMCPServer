@@ -138,41 +138,54 @@ test('the app says so when the router cannot be read', { skip }, (t) => {
 });
 
 // A stand-in that keeps state, for the driver: Refused is refused, Lost takes
-// the switch but fails its answer, Brief and Short end by themselves, and a
-// file named `down` makes every command answer as if the broker were not running.
+// the switch but fails its answer, and Brief, Short and Late end by themselves.
+// Files beside it steer it: `status-fails` makes a read answer as if the broker
+// were not running, `status-hangs` holds a read until the file is gone and then
+// fails it, and `omit` names a project that a read leaves out. Each line of
+// calls.log starts with the time the command began.
 const STATEFUL_ADMIN = String.raw`
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const has = (file) => existsSync(path.join(here, file));
 const args = process.argv.slice(2);
 const say = (answer, code = 0) => {
   process.stdout.write(JSON.stringify(answer) + '\n');
   process.exitCode = code;
 };
-appendFileSync(path.join(here, 'calls.log'), args.join(' ') + '\n');
+const offline = () => say({ ok: false, offline: true, livePid: null, message: 'connect ENOENT' }, 20);
+appendFileSync(path.join(here, 'calls.log'), Date.now() + ' ' + args.join(' ') + '\n');
 const stateFile = path.join(here, 'state.json');
 const stored = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {};
 const state = Object.fromEntries(Object.entries(stored)
   .filter(([, entry]) => entry.until == null || Date.parse(entry.until) > Date.now()));
-const NAMES = ['Plain', 'Other', 'Refused', 'Lost', 'Brief', 'Short'];
+const NAMES = ['Plain', 'Other', 'Refused', 'Lost', 'Brief', 'Short', 'Late'];
+const LIVES = { Brief: 4000, Short: 10000, Late: 15000 };
 
-if (existsSync(path.join(here, 'down'))) {
-  say({ ok: false, offline: true, livePid: null, message: 'connect ENOENT' }, 20);
-} else if (args[0] === 'status') {
-  say({ ok: true, command: 'status', result: {
-    projects: NAMES.map((name) => ({ name, unattended: state[name] ?? { enabled: false } })),
-  } });
+if (args[0] === 'status') {
+  if (has('status-hangs')) {
+    for (let waited = 0; waited < 60000 && has('status-hangs'); waited += 50) await sleep(50);
+    offline();
+  } else if (has('status-fails')) {
+    offline();
+  } else {
+    const omit = has('omit') ? readFileSync(path.join(here, 'omit'), 'utf8').trim() : null;
+    say({ ok: true, command: 'status', result: {
+      projects: NAMES.filter((name) => name !== omit)
+        .map((name) => ({ name, unattended: state[name] ?? { enabled: false } })),
+    } });
+  }
 } else {
   const [, action, name] = args;
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await sleep(200);
   if (name === 'Refused') {
     say({ ok: false, command: 'unattended', result: { code: 'UNATTENDED_PROJECT_NOT_CONFIGURED' } }, 3);
   } else {
     if (action === 'on') {
-      const life = { Brief: 4000, Short: 12000 }[name]
-        ?? (args[3] === '--for-min' ? Number(args[4]) * 60000 : null);
+      const life = LIVES[name] ?? (args[3] === '--for-min' ? Number(args[4]) * 60000 : null);
       state[name] = {
         enabled: true,
         since: new Date().toISOString(),
@@ -215,8 +228,11 @@ test('the window keeps its state right when answers fail, queue up or expire', {
     'a refusal survives a switch that was already queued',
     'a new switch takes the refusal off',
     'a lost answer is followed by a read of the real state',
+    'a switch that failed is unconfirmed while the router cannot be read',
+    'the next read settles it',
+    'a read that does not list a row leaves it while its switch is under way',
     'a read that fails leaves the rows as they were',
-    'a router that is down is not asked in a loop',
-    'the next expiry is still read after a failed one',
+    'a router that is down is not asked again before the next deadline',
+    'a deadline that passed during a failed read gets one more read',
   ]);
 });
