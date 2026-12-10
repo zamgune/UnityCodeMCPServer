@@ -489,14 +489,20 @@ sh Tools/unity-mcp-router/scripts/install-unattended-app.sh
 
 1. `editor_status`가 정확한 project path, `ready`, compile/import/domain reload 없음, Play Mode
    정지를 보여야 한다.
-2. 그 operation의 status tool(`test_status`, `build_status` 등)이 끝났다고 직접 말해야 한다.
+2. status tool이 있는 operation(test, build, build target 전환, recompile, package)은 그 tool이
+   끝났다고 직접 말하거나, 그런 작업의 기록이 아예 없다고(`idle`: 시작된 적이 없음) 말해야 한다.
    진행 중(`OPERATION_STATUS_ACTIVE`)은 물론이고 읽을 수 없는 답, 조회 실패, Pipeline의
    `Test run failed: ...`처럼 실행이 끝났는지 증명하지 못하는 답
    (`OPERATION_STATUS_UNREADABLE`, `OPERATION_STATUS_UNAVAILABLE`)도 쉬는 상태로 보지 않는다.
+   status tool이 없는 operation(`eval`, `run_script`, 씬 편집 등)은 1의 `editor_status`만이
+   증거다. 이 답은 Editor main thread에서 나오므로 동기 호출이 아직 main thread를 쥐고 있지
+   않다는 것까지는 보여 준다.
 3. Editor는 쉬고 있는데 테스트 실행의 status가 끝났다고 말하지 않으면(시작되지 못한 실행이 요청
    파일을 남겨 `running`으로 남은 경우 등) broker가 그 operation의 cancel tool(`test_cancel`)을
    한 번 보내고 status가 멈추기를 최대 15초 기다린다. 취소는 그 operation이 아직 잠겨 있고 같은
    실행을 추적 중이며 무인 모드가 켜져 있을 때만 나간다. 테스트가 아닌 operation은 취소하지 않는다.
+   확인용 호출은 각각 10초 안에 답이 없으면 포기한다. 다른 호출 뒤에서 기다리는 시간도 여기에
+   들어가며, 기다리다 포기한 호출은 나중에 보내지 않는다.
 4. 3초 뒤 같은 조건을 한 번 더 확인한 다음 operation을 `abandoned`로 resolve한다. 취소로 tracker가
    먼저 끝냈다면 record는 `COMPLETED`(또는 전달이 불확실했던 실행이면 `abandoned`)로 남는다.
    확인하는 동안 무인 모드가 꺼지거나 만료되면 잠금은 그대로 둔다.
@@ -515,6 +521,10 @@ validation turn을 쥐고 있음), `RELEASE_IN_PROGRESS`, `BROKER_DRAINING`. 해
 - 실제로 돌고 있는 EditMode 테스트는 `editor_status`로 쉬는 Editor와 구분되지 않는다. 그런
   실행에 release를 부르면 status는 `cancelled`가 되지만 Unity는 남은 테스트를 끝까지 돌린다.
   그래서 status가 실행에 걸릴 만한 시간보다 오래 멈춰 있을 때만 쓴다.
+- status tool이 없는 operation이 띄워 둔 비동기 작업(`run_script`의 Task가 `timeout_ms`를 넘겨
+  detached로 남은 경우 등)은 Editor가 쉬는 것처럼 보여도 계속 돌 수 있다. 응답이 정상적으로 돌아온
+  경우에도 Pipeline은 그런 작업을 남겨 두므로 잠금이 막아 주던 것은 아니지만, 해제한 뒤에는
+  Console과 프로젝트 상태를 다시 확인한다.
 - Editor가 열려 있고 응답해야 한다. 닫혔거나 멈춘 Editor의 잠금과, 버려진 validation turn의
   회수는 이 기능의 범위가 아니다(위 `UNKNOWN_OUTCOME` 절차와 workspace resolve를 쓴다).
 - admin CLI는 같은 계정의 모든 process가 실행할 수 있으므로 agent가 스위치를 켜는 것을 기술적으로

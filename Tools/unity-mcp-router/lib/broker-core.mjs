@@ -15,6 +15,7 @@ import {
   isTestRunTool,
   responseIsActive,
   responseIsErroredTerminal,
+  responseIsResting,
   responseIsTerminal,
   responseMatchesAsyncCorrelation,
   responseStartsAsync,
@@ -485,6 +486,7 @@ export class BrokerCore {
     unattendedStore = UnattendedStore.memory(),
     releaseSettleMs = RELEASE_SETTLE_MS,
     releaseCancelWaitMs = RELEASE_CANCEL_WAIT_MS,
+    releaseProbeTimeoutMs = RELEASE_PROBE_TIMEOUT_MS,
   }) {
     this.config = config;
     this.asyncStartConfirmMs = asyncStartConfirmMs;
@@ -492,6 +494,7 @@ export class BrokerCore {
     this.unattended = unattendedStore;
     this.releaseSettleMs = releaseSettleMs;
     this.releaseCancelWaitMs = releaseCancelWaitMs;
+    this.releaseProbeTimeoutMs = releaseProbeTimeoutMs;
     this.releasesInFlight = new Set();
     this.journal = journal;
     this.workspaceStore = workspaceStore;
@@ -3747,11 +3750,14 @@ export class BrokerCore {
           );
         },
       });
-      if (this.#asyncStartRefuted(tracker, response)) {
+      // The operation was resolved, or is being resolved, while this status was
+      // on its way: the answer is no longer this tracker's to act on.
+      const retired = tracker.resolving || this.asyncByProject.get(tracker.project.key) !== tracker;
+      if (!retired && this.#asyncStartRefuted(tracker, response)) {
         await this.#abandonUnconfirmedAsyncTracker(tracker, 'status was already finished');
         return;
       }
-      if (responseIsTerminal(tracker.spec, response)) {
+      if (!retired && responseIsTerminal(tracker.spec, response)) {
         if (!responseMatchesAsyncCorrelation(tracker.correlation, response)) {
           tracker.correlationFault = true;
           this.#addRecoveryFault(
@@ -3777,7 +3783,7 @@ export class BrokerCore {
 
   async #observeAsyncResponse(project, toolName, response) {
     const tracker = this.asyncByProject.get(project.key);
-    if (!tracker) return;
+    if (!tracker || tracker.resolving) return;
     if (toolName !== tracker.spec.statusTool && !tracker.spec.allowedMutations.includes(toolName)) return;
     if (this.#asyncStartRefuted(tracker, response)) {
       await this.#abandonUnconfirmedAsyncTracker(tracker, 'status was already finished');
@@ -3907,17 +3913,21 @@ export class BrokerCore {
 
   // A status or cancel call the broker makes for itself, in the project's queue.
   // The wait for the queue counts against the same short limit as the call.
-  // `stillWanted` is asked at the moment the call leaves the queue.
+  // The queue only drops an overdue call when the one in front of it ends, so
+  // the signal takes this one out at the limit: a call that waited too long is
+  // never sent late. `stillWanted` is asked at the moment the call leaves the
+  // queue.
   async #brokerToolCall(project, toolName, classification, stillWanted = null) {
     try {
       const response = await this.schedulerFor(project).enqueue({
         clientId: 'broker-unattended-release',
         operationId: `unattended-release:${randomUUID()}`,
         classification,
-        deadlineMs: RELEASE_PROBE_TIMEOUT_MS,
+        deadlineMs: this.releaseProbeTimeoutMs,
+        signal: AbortSignal.timeout(this.releaseProbeTimeoutMs),
         run: async ({ deadlineAt }) => {
           if (stillWanted && !stillWanted()) return { skipped: true };
-          const timeoutMs = Math.max(1, Math.min(RELEASE_PROBE_TIMEOUT_MS, deadlineAt - Date.now()));
+          const timeoutMs = Math.max(1, Math.min(this.releaseProbeTimeoutMs, deadlineAt - Date.now()));
           return this.childFor(project).request(
             'tools/call',
             { name: toolName, arguments: {} },
@@ -3944,8 +3954,11 @@ export class BrokerCore {
   // What the Editor and the operation's own status tool say right now. Nothing
   // here is taken on the word of the session that asks for the release.
   // `statusProblem` is null only when the status itself says the operation is
-  // over: one that cannot be read, or that ends in Pipeline's own error, says
-  // nothing about what Unity is doing.
+  // over, or that nothing of its kind was ever started: one that cannot be
+  // read, or that ends in Pipeline's own error, says nothing about what Unity
+  // is doing. An operation without a status tool has only the Editor to ask:
+  // editor_status is answered on the Editor's main thread, so its answer shows
+  // that no synchronous call is still holding that thread.
   async #restEvidence(project, spec) {
     const blockers = [];
     const editor = await this.#brokerToolCall(project, 'editor_status', TOOL_CLASSES.SAFE_READ);
@@ -3956,7 +3969,8 @@ export class BrokerCore {
       const status = await this.#brokerToolCall(project, spec.statusTool, TOOL_CLASSES.SAFE_READ);
       if (status.transportFailure) statusProblem = 'OPERATION_STATUS_UNAVAILABLE';
       else if (responseIsActive(spec, status)) statusProblem = 'OPERATION_STATUS_ACTIVE';
-      else if (!responseIsTerminal(spec, status) || responseIsErroredTerminal(spec, status)) {
+      else if (responseIsErroredTerminal(spec, status)
+        || !(responseIsTerminal(spec, status) || responseIsResting(spec, status))) {
         statusProblem = 'OPERATION_STATUS_UNREADABLE';
       }
     }

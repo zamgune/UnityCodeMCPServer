@@ -104,10 +104,12 @@ While it is on, a mutation refused with `PROJECT_ASYNC_OPERATION_FENCE` or
 `PROJECT_UNKNOWN_OUTCOME_FENCE` names `unity_router_operation_release`. When the operation it names
 is stuck (its status has not moved for longer than the run could take, or the Editor is plainly
 idle), call that tool with the operation ID instead of waiting for the user. The broker itself
-checks that the Editor is ready, not compiling or reloading, with Play Mode stopped, and that the
-operation's own status says it is over; on an idle Editor it cancels a test run whose status does
-not say so (a stale `running`, or Pipeline's `Test run failed`). `EDITOR_NOT_AT_REST` means Unity may still be working: wait `retryAfterSec` and ask again,
-do not look for another way around the lock. A released operation's result is unknown: re-check
+checks that the Editor is ready, not compiling or reloading, with Play Mode stopped, and, for an
+operation that has a status tool (tests, builds, recompiles, packages), that its status says it is
+over or that nothing of the kind was started; on an idle Editor it cancels a test run whose status
+does not say so (a stale `running`, or Pipeline's `Test run failed`). Any other operation has only
+the Editor's own answer as evidence. `EDITOR_NOT_AT_REST` means Unity may still be working: wait
+`retryAfterSec` and ask again, do not look for another way around the lock. A released operation's result is unknown: re-check
 `editor_status` and the Console, then run it again if its result is needed. With the mode off the
 tool answers `UNATTENDED_MODE_OFF`; report the stuck operation and continue with work that does
 not need Unity.

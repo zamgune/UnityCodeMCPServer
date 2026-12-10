@@ -21,7 +21,7 @@ async function waitUntil(predicate, timeoutMs = 5_000) {
 }
 
 async function fixture(t, recovered = null, {
-  toolTimeoutSec, asyncStartConfirmMs, asyncBaselineTimeoutMs, priorStatus, unattendedStore,
+  toolTimeoutSec, asyncStartConfirmMs, asyncBaselineTimeoutMs, priorStatus, unattendedStore, releaseProbeTimeoutMs,
 } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'pipeline-1-broker-'));
   const projectPath = path.join(root, 'A');
@@ -58,6 +58,7 @@ async function fixture(t, recovered = null, {
     ...(asyncBaselineTimeoutMs === undefined ? {} : { asyncBaselineTimeoutMs }),
     ...(unattendedStore === undefined ? {} : { unattendedStore }),
     releaseSettleMs: 50, releaseCancelWaitMs: 2_000,
+    ...(releaseProbeTimeoutMs === undefined ? {} : { releaseProbeTimeoutMs }),
   });
   t.after(async () => { await core.close(); await rm(root, { recursive: true, force: true }); });
   const adminMessages = [];
@@ -571,8 +572,8 @@ test('a status that turns terminal while a resolution is being written does not 
   const markResolved = h.journal.markResolved.bind(h.journal);
   h.journal.markResolved = async (...args) => {
     // The run ends just as the resolution starts; the poller reads that first.
-    await writeFile(h.statusFile, JSON.stringify({ status: 'completed', result: 'Passed' }));
     const seen = (await statusAnswers(h)).length;
+    await writeFile(h.statusFile, JSON.stringify({ status: 'completed', result: 'Passed' }));
     await waitUntil(async () => (await statusAnswers(h)).slice(seen).includes('completed'));
     return markResolved(...args);
   };
@@ -585,6 +586,82 @@ test('a status that turns terminal while a resolution is being written does not 
   assert.equal(h.core.draining, false);
   assert.equal(h.core.asyncByProject.size, 0);
   assert.equal(h.core.leases.list().length, 0);
+});
+
+// Calls the fake Editor has seen so far; none before its process has started.
+const fakeCalls = async (h, kind, name) => (await h.events().catch(() => []))
+  .filter((event) => event.kind === kind && event.name === name).length;
+
+test('a status answer that arrives after its operation was resolved does not fence the project again', async (t) => {
+  // A recovered build whose status tool answers late, and by then for another build.
+  const h = await fixture(t, { trigger: 'build_run', status: 'build_status', correlation: { buildId: 'lost-build' },
+    fileStatus: { status: 'completed', buildId: 'another-build', answerAfterMs: 600 } });
+  await waitUntil(async () => await fakeCalls(h, 'call-start', 'build_status') > 0);
+  const tracker = h.core.asyncByProject.get(h.projectKey);
+  assert.equal(tracker.pollInFlight, true);
+
+  const resolved = await h.admin('unity_router_operation_resolve', {
+    operationId: 'recovered', resolution: 'abandoned', confirmNoLongerRunning: true,
+  });
+  assert.notEqual(resolved.result.isError, true, resolved.result.content[0].text);
+  assert.equal(tracker.pollInFlight, true, 'the status answered before the resolution was written');
+  await waitUntil(() => tracker.pollInFlight === false);
+
+  assert.equal(h.core.recoveryFaults.size, 0);
+  assert.equal(h.journal.get('recovered').state, 'RESOLVED');
+  const next = await h.call('mutate_once', { marker: 'after-resolution' });
+  assert.notEqual(next.result.isError, true, next.result.content[0].text);
+});
+
+test('unattended release takes a status tool that keeps no status at all as rest', async (t) => {
+  for (const recovered of [
+    { trigger: 'build_run', status: 'build_status', correlation: { buildId: 'lost-build' } },
+    { trigger: 'script_recompile', status: 'script_recompile_status' },
+  ]) {
+    await t.test(recovered.trigger, async (t) => {
+      // Journaled as running, but Pipeline has nothing of the kind: it never started.
+      const h = await fixture(t, { ...recovered, fileStatus: { status: 'idle' } });
+      await h.editorSays(IDLE_EDITOR);
+      await h.admin('unity_router_unattended', { project: 'A', enabled: true });
+      await waitUntil(async () => await fakeCalls(h, 'call-end', recovered.status.replace('script_', '')) > 1);
+      assert.equal(h.journal.get('recovered').state, 'RUNNING');
+      assert.equal(h.core.asyncByProject.size, 1);
+
+      const released = await release(h, 'recovered');
+      assert.equal(released.result.structuredContent.released, true, released.result.content[0].text);
+      assert.equal(released.result.structuredContent.cancelledRun, false);
+      assert.equal(h.journal.get('recovered').resolution, 'abandoned');
+      assert.equal(h.core.asyncByProject.size, 0);
+      assert.equal(h.core.leases.list().length, 0);
+    });
+  }
+});
+
+test('unattended release does not wait behind a slow call for longer than its own limit', async (t) => {
+  const h = await fixture(t, { trigger: 'test_run', status: 'test_status', fileStatus: STALE_RUNNING },
+    { releaseProbeTimeoutMs: 150 });
+  await h.admin('unity_router_unattended', { project: 'A', enabled: true });
+  await waitUntil(async () => await fakeCalls(h, 'call-end', 'test_status') > 0);
+  // An Editor that takes long over one read keeps the project's queue busy.
+  await h.editorSays({ ...IDLE_EDITOR, delayMs: 2_500 });
+  let slowAnswered = false;
+  const slow = h.otherSession('editor_status').then((response) => { slowAnswered = true; return response; });
+  await waitUntil(async () => await fakeCalls(h, 'call-start', 'editor_status') > 0);
+  await h.editorSays(IDLE_EDITOR);
+
+  const refused = await release(h, 'recovered');
+  assert.equal(slowAnswered, false, 'the release waited for the slow call to end');
+  assert.equal(refused.result.structuredContent.code, 'EDITOR_NOT_AT_REST');
+  assert.deepEqual(refused.result.structuredContent.blockers,
+    ['EDITOR_STATUS_UNAVAILABLE', 'OPERATION_STATUS_UNAVAILABLE']);
+  assert.equal(h.journal.get('recovered').state, 'RUNNING');
+  assert.equal(h.core.releasesInFlight.size, 0);
+
+  // Nothing of the release is left in the queue to go out late.
+  assert.notEqual((await slow).result.isError, true);
+  await waitUntil(async () => await fakeCalls(h, 'call-end', 'test_status') > 1);
+  assert.equal(await fakeCalls(h, 'call-start', 'editor_status'), 1);
+  assert.equal(await cancelCalls(h), 0);
 });
 
 test('unattended release takes only a status that says the operation is over', async (t) => {

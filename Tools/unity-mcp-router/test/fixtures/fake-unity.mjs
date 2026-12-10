@@ -360,6 +360,12 @@ async function handle(message) {
     // A held run belongs to the Editor, not to this process: it ends at a time,
     // whichever fake process is asked afterwards.
     if (Number.isFinite(status.endsAt)) status = Date.now() < status.endsAt ? { status: 'running' } : status.final;
+    // An answer the Editor is slow to give: it arrives this much later.
+    if (Number(status.answerAfterMs) > 0) {
+      const { answerAfterMs, ...late } = status;
+      await new Promise((resolve) => setTimeout(resolve, Number(answerAfterMs)));
+      status = late;
+    }
     if (status.hang === true) {
       // An Editor whose main thread is busy: the status call gets no answer.
       record('call-end', { id: message.id, name, projectPath, status: 'hang' });

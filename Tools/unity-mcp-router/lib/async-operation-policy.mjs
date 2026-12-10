@@ -1,6 +1,10 @@
-const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], exclusive: true });
-const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], exclusive: true });
-const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'] });
+// Pipeline's build, target switch, recompile and package status tools answer
+// `idle` while they keep no status at all: nothing of that kind has been
+// started. That is rest, but it is not an end, so no tracker completes on it.
+const NOTHING_STARTED = Object.freeze(['idle']);
+const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], resting: NOTHING_STARTED, exclusive: true });
+const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, exclusive: true });
+const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'], resting: NOTHING_STARTED });
 // Unity CLI 1.0 answers test_status for a finished run that Pipeline judges
 // unsuccessful with a plain error sentence and no status field. These are the
 // sentences of Pipeline 1.0.1's TestRunVerdict.JudgeStatus that say the run
@@ -18,7 +22,7 @@ const TEST_FINISHED_TEXT = Object.freeze([
 // cannot trust. Every other tracker keeps waiting on it, as it always did.
 const TEST_ERRORED_TEXT = Object.freeze([/\bTest run failed: /]);
 const TEST = Object.freeze({ statusTool: 'test_status', active: ['running', 'in_progress'], terminal: ['completed', 'cancelled', 'failed', 'error', 'no_tests'], terminalText: TEST_FINISHED_TEXT });
-const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
+const PACKAGE = Object.freeze({ statusTool: 'package_status', active: ['in_progress'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, when: (args) => args.wait !== true && args.dry_run !== true && args['dry-run'] !== true });
 
 // Exact wire names, not a request-rewriting layer. Keep the pre-0.9 names for
 // older projects and durable journals; Pipeline 1.0 only advertises grouped names.
@@ -33,7 +37,7 @@ const SPECS = Object.freeze({
   test_run: Object.freeze({ ...TEST, when: (args) => args['async-tests'] === true, allowedMutations: ['test_cancel'] }),
   package_add: PACKAGE,
   package_remove: PACKAGE,
-  package_resolve: Object.freeze({ statusTool: 'package_status', active: ['in_progress', 'queued'], terminal: ['completed', 'failed', 'error'], assumeActiveOnSuccess: true }),
+  package_resolve: Object.freeze({ statusTool: 'package_status', active: ['in_progress', 'queued'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, assumeActiveOnSuccess: true }),
 });
 
 function collectStatuses(value, output, depth = 0) {
@@ -142,6 +146,7 @@ export function asyncSpecFor(toolName, args = {}) {
     active: Object.freeze([...spec.active]),
     terminal: Object.freeze([...spec.terminal]),
     terminalText: spec.terminalText ?? Object.freeze([]),
+    resting: Object.freeze([...(spec.resting ?? [])]),
     erroredStatuses: Object.freeze([]),
     erroredText: Object.freeze([]),
     exclusive: spec.exclusive === true,
@@ -212,6 +217,14 @@ export function responseIsTerminal(spec, response) {
   if (spec.terminalText.length === 0) return false;
   const text = responseText(response);
   return spec.terminalText.some((pattern) => pattern.test(text));
+}
+
+// The status tool keeps no status: nothing of this kind was ever started.
+export function responseIsResting(spec, response) {
+  if (!spec || response?.error || response?.result?.isError === true) return false;
+  const statuses = [...responseStatuses(response)];
+  if (statuses.some((status) => spec.active.includes(status) || spec.terminal.includes(status))) return false;
+  return statuses.some((status) => spec.resting.includes(status));
 }
 
 // A terminal status that does not say how the operation itself ended.
