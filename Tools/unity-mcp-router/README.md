@@ -332,7 +332,7 @@ operation reconciliation은 stable admin wrapper의 고정된 config, pinned Nod
 `unity_router_operation_release`로 그 프로젝트의 멈춘 operation 잠금을 직접 놓을 수 있고, Editor가
 쉬고 있는지는 broker가 `editor_status`와 해당 status tool로 직접 확인한다. 절차와 한계는
 [OPERATIONS.md의 무인 모드](docs/OPERATIONS.md#무인-모드-unattended-mode)에 있다. 명령 대신
-`Unity 무인 모드` 앱(`sh scripts/install-unattended-app.sh`로 설치)에서 눌러서 켜고 끌 수 있다.
+`Unity 무인 모드` 앱(`sh scripts/install-unattended-app.sh`로 설치)의 프로젝트별 스위치로 켜고 끌 수 있다.
 
 ```sh
 /Users/zamgune/.unity-mcp-router/bin/unity-mcp-router-admin unattended on SlashNClaim --for-min 480

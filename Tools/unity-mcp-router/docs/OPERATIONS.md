@@ -469,15 +469,24 @@ id를 stable admin에 직접 전달할 필요는 없다.
 ```
 
 명령을 외우지 않으려면 `Unity 무인 모드` 앱을 쓴다. Spotlight에서 "무인 모드"로 실행하면
-프로젝트 목록(🟢 켜짐, ⚪️ 꺼짐)이 뜨고, 고른 뒤 8시간/12시간/24시간/끌 때까지/끄기 중 하나를
-누른다. 앱은 위 `status`와 `unattended on|off` 명령만 실행한다. 설치와 갱신:
+프로젝트마다 스위치가 달린 창이 뜬다. 스위치를 누르면 바로 적용되고 창은 열려 있다. 켤 때
+적용할 시간(8시간/12시간/24시간/끌 때까지)은 창 위쪽에서 고르며, 켜진 프로젝트 옆에 만료
+시각이 보인다. 이미 켜진 프로젝트의 시간을 바꾸려면 껐다가 다시 켠다. 상태는 앱을 열 때,
+앱으로 돌아올 때, 만료 시각이 지났을 때, 새로 고침(⌘R)을 누를 때 다시 읽는다. 앱은 위
+`status`와 `unattended on|off` 명령만 실행한다.
+
+목록에서 잘 쓰지 않는 프로젝트는 행을 우클릭해 "숨기기"로 치운다. 숨긴 것은 목록 맨 아래
+"숨긴 프로젝트 N개"를 눌러 펼치면 보이고, 거기서도 스위치는 그대로 쓸 수 있으며 우클릭
+"다시 보이기"로 되돌린다. 숨긴 프로젝트 중 켜진 것이 있으면 접힌 상태에서도 "N개 켜짐"이
+보인다. 숨김은 이 앱의 설정일 뿐이라 router 등록과 무인 모드 동작에는 영향이 없다. 설치와 갱신:
 
 ```sh
 sh Tools/unity-mcp-router/scripts/install-unattended-app.sh
 ```
 
-`~/Applications/Unity 무인 모드.app`이 만들어진다(macOS 기본 `osacompile`, 내려받는 것 없음).
-스크립트(`scripts/unattended-toggle.jxa.js`)를 고치면 다시 실행한다. router 설치와는 별개다.
+`~/Applications/Unity 무인 모드.app`이 만들어진다. `scripts/unattended-switch.swift`를 그
+자리에서 컴파일하므로 Xcode 명령줄 도구(`xcode-select --install`)가 필요하고, 내려받는 것은
+없다. 소스를 고치면 다시 실행하고, 열려 있던 앱은 닫았다가 다시 연다. router 설치와는 별개다.
 
 - `--for-min`은 1~10080분(7일)이며 지나면 스스로 꺼진다. 없으면 끌 때까지 켜져 있다.
 - 현재 상태는 `status`의 `projects[].unattended`(`enabled`, `since`, `until`)로 본다.
