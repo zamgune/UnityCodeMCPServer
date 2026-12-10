@@ -93,6 +93,27 @@ absent and no Bee, queued/running/tracked operation, handoff or unresolved outco
 An open Editor is never assumed idle. If a token was reclaimed, begin a new turn before validation;
 do not reuse the old token or bypass the broker.
 
+### Unattended mode
+
+The user can put a project in unattended mode for the time they are away
+(`unity-mcp-router-admin unattended on PROJECT [--for-min N]`, `unattended off PROJECT`;
+`unity_router_status` shows it as `projects[].unattended`). Only the user turns it on or off: do
+not run that command unless the user asked for it in this conversation.
+
+While it is on, a mutation refused with `PROJECT_ASYNC_OPERATION_FENCE` or
+`PROJECT_UNKNOWN_OUTCOME_FENCE` names `unity_router_operation_release`. When the operation it names
+is stuck (its status has not moved for longer than the run could take, or the Editor is plainly
+idle), call that tool with the operation ID instead of waiting for the user. The broker itself
+checks that the Editor is ready, not compiling or reloading, with Play Mode stopped, and, for an
+operation that has a status tool (tests, builds, recompiles, packages), that its status says it is
+over (for a build, target switch or recompile, `idle` also counts: no status is kept); on an idle
+Editor it cancels a test run whose status does not say so (a stale `running`, or Pipeline's
+`Test run failed`). Any other operation has only the Editor's own answer as evidence. `EDITOR_NOT_AT_REST` means Unity may still be working: wait
+`retryAfterSec` and ask again, do not look for another way around the lock. A released operation's result is unknown: re-check
+`editor_status` and the Console, then run it again if its result is needed. With the mode off the
+tool answers `UNATTENDED_MODE_OFF`; report the stuck operation and continue with work that does
+not need Unity.
+
 ## Package verification
 
 - Authoritative version: `Packages/com.zamgune.unity-pipeline-compat/package.json`.

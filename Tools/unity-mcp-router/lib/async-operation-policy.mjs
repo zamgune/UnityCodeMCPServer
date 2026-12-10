@@ -1,6 +1,14 @@
-const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], exclusive: true });
-const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], exclusive: true });
-const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'] });
+// Pipeline's build, target switch and recompile status tools answer `idle`
+// while they keep no status at all. With an Editor that answers `ready` that
+// is rest: each of these writes its status before it starts, and while one
+// runs the Editor is compiling or its main thread is taken. It is not an end,
+// so no tracker completes on it. Package operations are left out: UPM works in
+// the background of a ready Editor, and an add or remove writes its status
+// only after the request has started.
+const NOTHING_STARTED = Object.freeze(['idle']);
+const BUILD = Object.freeze({ statusTool: 'build_status', active: ['queued', 'building'], terminal: ['completed', 'failed', 'cancelled', 'error'], resting: NOTHING_STARTED, exclusive: true });
+const SWITCH = Object.freeze({ active: ['switching'], terminal: ['completed', 'failed', 'error'], resting: NOTHING_STARTED, exclusive: true });
+const RECOMPILE = Object.freeze({ active: ['triggered', 'compiling'], terminal: ['completed', 'up_to_date', 'failed', 'error'], resting: NOTHING_STARTED });
 // Unity CLI 1.0 answers test_status for a finished run that Pipeline judges
 // unsuccessful with a plain error sentence and no status field. These are the
 // sentences of Pipeline 1.0.1's TestRunVerdict.JudgeStatus that say the run
@@ -142,6 +150,7 @@ export function asyncSpecFor(toolName, args = {}) {
     active: Object.freeze([...spec.active]),
     terminal: Object.freeze([...spec.terminal]),
     terminalText: spec.terminalText ?? Object.freeze([]),
+    resting: Object.freeze([...(spec.resting ?? [])]),
     erroredStatuses: Object.freeze([]),
     erroredText: Object.freeze([]),
     exclusive: spec.exclusive === true,
@@ -212,6 +221,15 @@ export function responseIsTerminal(spec, response) {
   if (spec.terminalText.length === 0) return false;
   const text = responseText(response);
   return spec.terminalText.some((pattern) => pattern.test(text));
+}
+
+// The status tool keeps no status of this kind, for the tools where that
+// shows, together with a ready Editor, that none is in progress.
+export function responseIsResting(spec, response) {
+  if (!spec || response?.error || response?.result?.isError === true) return false;
+  const statuses = [...responseStatuses(response)];
+  if (statuses.some((status) => spec.active.includes(status) || spec.terminal.includes(status))) return false;
+  return statuses.some((status) => spec.resting.includes(status));
 }
 
 // A terminal status that does not say how the operation itself ended.

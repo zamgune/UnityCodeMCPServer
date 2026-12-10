@@ -14,7 +14,9 @@ function usage() {
     '       broker-admin.mjs editor status UUID --runtime-root DIR --config FILE\n' +
     '       broker-admin.mjs operation status UUID --runtime-root DIR --config FILE\n' +
     '       broker-admin.mjs operation resolve UUID confirmed_completed [--confirm-no-longer-running] --runtime-root DIR --config FILE\n' +
-    '       broker-admin.mjs workspace resolve UUID --confirm --runtime-root DIR --config FILE\n',
+    '       broker-admin.mjs workspace resolve UUID --confirm --runtime-root DIR --config FILE\n' +
+    '       broker-admin.mjs unattended on PROJECT [--for-min N] --runtime-root DIR --config FILE\n' +
+    '       broker-admin.mjs unattended off PROJECT --runtime-root DIR --config FILE\n',
   );
   process.exit(64);
 }
@@ -58,6 +60,22 @@ function parseArgs(argv) {
       workspace_action: workspaceAction,
       lease_token: leaseToken,
       ...parseRuntimeArgs(argv.slice(4), { allowTimeout: false }),
+    };
+  }
+  if (command === 'unattended') {
+    const unattendedAction = argv[1];
+    const project = argv[2];
+    if (!['on', 'off'].includes(unattendedAction) || !/^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(project ?? '')) usage();
+    const timed = argv[3] === '--for-min';
+    if (timed && (unattendedAction !== 'on' || !/^[1-9][0-9]{0,4}$/.test(argv[4] ?? '') || Number(argv[4]) > 10080)) {
+      usage();
+    }
+    return {
+      command,
+      unattended_action: unattendedAction,
+      project,
+      ...(timed ? { for_min: Number(argv[4]) } : {}),
+      ...parseRuntimeArgs(argv.slice(timed ? 5 : 3), { allowTimeout: false }),
     };
   }
   if (command !== 'operation') usage();
@@ -286,6 +304,13 @@ try {
   } else if (args.command === 'workspace' && args.workspace_action === 'resolve') {
     tool = 'unity_router_workspace_resolve';
     toolArguments = { leaseToken: args.lease_token, confirm: true };
+  } else if (args.command === 'unattended') {
+    tool = 'unity_router_unattended';
+    toolArguments = {
+      project: args.project,
+      enabled: args.unattended_action === 'on',
+      ...(args.for_min === undefined ? {} : { forMin: args.for_min }),
+    };
   } else {
     tool = {
       status: 'unity_router_status',
@@ -305,8 +330,8 @@ try {
   write({
     ok,
     command: args.command,
-    ...((args.operation_action ?? args.editor_action ?? args.workspace_action)
-      ? { action: args.operation_action ?? args.editor_action ?? args.workspace_action }
+    ...((args.operation_action ?? args.editor_action ?? args.workspace_action ?? args.unattended_action)
+      ? { action: args.operation_action ?? args.editor_action ?? args.workspace_action ?? args.unattended_action }
       : {}),
     result: structured,
   });

@@ -41,6 +41,10 @@ const projectPath = projectIndex >= 0 ? path.resolve(argv[projectIndex + 1]) : n
 const asyncStatusFile = stateFile
   ? `${stateFile}.${Buffer.from(projectPath ?? 'none').toString('hex').slice(-24)}.async.json`
   : null;
+// What the Editor says about itself, when a test writes it here.
+const editorStatusFile = stateFile
+  ? `${stateFile}.${Buffer.from(projectPath ?? 'none').toString('hex').slice(-24)}.editor.json`
+  : null;
 record('spawn', { projectPath });
 if (process.env.FAKE_UNITY_IGNORE_STDIN_EOF === '1') setInterval(() => {}, 1_000);
 
@@ -196,6 +200,10 @@ function toolResult(id, text, structuredContent) {
 function stateContains(kind, key) {
   if (!stateFile || !existsSync(stateFile)) return false;
   return readFileSync(stateFile, 'utf8').split('\n').some((line) => line.includes(`"kind":"${kind}"`) && line.includes(`"key":"${key}"`));
+}
+
+async function heldUntilExists(file) {
+  while (!existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 async function handle(message) {
@@ -356,6 +364,12 @@ async function handle(message) {
     // A held run belongs to the Editor, not to this process: it ends at a time,
     // whichever fake process is asked afterwards.
     if (Number.isFinite(status.endsAt)) status = Date.now() < status.endsAt ? { status: 'running' } : status.final;
+    // An answer the Editor is slow to give: held until the test lets it go.
+    if (status.held === true) {
+      const { held, ...late } = status;
+      await heldUntilExists(`${asyncStatusFile}.gate`);
+      status = late;
+    }
     if (status.hang === true) {
       // An Editor whose main thread is busy: the status call gets no answer.
       record('call-end', { id: message.id, name, projectPath, status: 'hang' });
@@ -515,6 +529,15 @@ async function handle(message) {
   if (name === 'editor_status' && process.env.FAKE_UNITY_HANDOFF_STATUS_UNAVAILABLE === '1') {
     const status = { status: 'ready', projectPath, playMode: 'stopped' };
     record('call-end', { id: message.id, name, projectPath, fallback: true });
+    toolResult(message.id, JSON.stringify(status), status);
+    return;
+  }
+  if (name === 'editor_status' && editorStatusFile && existsSync(editorStatusFile)) {
+    const { delayMs, held, ...said } = JSON.parse(readFileSync(editorStatusFile, 'utf8'));
+    if (Number.isFinite(delayMs)) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (held === true) await heldUntilExists(`${editorStatusFile}.gate`);
+    const status = { projectPath, ...said };
+    record('call-end', { id: message.id, name, projectPath, status: status.status });
     toolResult(message.id, JSON.stringify(status), status);
     return;
   }

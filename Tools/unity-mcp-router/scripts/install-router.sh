@@ -249,6 +249,7 @@ lib/project-access-audit.mjs
 lib/project-scheduler.mjs
 lib/recovery-policy.mjs
 lib/tool-registry.mjs
+lib/unattended-store.mjs
 lib/unity-child.mjs
 lib/workspace-lease-store.mjs'
 

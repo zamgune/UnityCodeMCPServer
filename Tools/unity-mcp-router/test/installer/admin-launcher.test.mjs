@@ -180,6 +180,27 @@ test('stable admin operation grammar forwards exact immutable deployment argumen
         '--runtime-root', f.release, '--config', path.join(f.deployment, 'config.json'),
       ],
     },
+    {
+      argv: ['unattended', 'on', 'SheepWolf'],
+      forwarded: [
+        'unattended', 'on', 'SheepWolf',
+        '--runtime-root', f.release, '--config', path.join(f.deployment, 'config.json'),
+      ],
+    },
+    {
+      argv: ['unattended', 'on', 'SheepWolf', '--for-min', '480'],
+      forwarded: [
+        'unattended', 'on', 'SheepWolf', '--for-min', '480',
+        '--runtime-root', f.release, '--config', path.join(f.deployment, 'config.json'),
+      ],
+    },
+    {
+      argv: ['unattended', 'off', 'SheepWolf'],
+      forwarded: [
+        'unattended', 'off', 'SheepWolf',
+        '--runtime-root', f.release, '--config', path.join(f.deployment, 'config.json'),
+      ],
+    },
   ];
 
   for (const entry of accepted) {
@@ -220,6 +241,21 @@ test('stable admin operation grammar forwards exact immutable deployment argumen
     ['workspace', 'resolve', OPERATION_ID, '--force'],
     ['workspace', 'resolve', OPERATION_ID, '--confirm', '--confirm'],
     ['workspace', 'status', OPERATION_ID, '--confirm'],
+    ['unattended'],
+    ['unattended', 'on'],
+    ['unattended', 'status', 'SheepWolf'],
+    ['unattended', 'on', '../SheepWolf'],
+    ['unattended', 'on', '--for-min'],
+    ['unattended', 'on', 'SheepWolf', '--for-min'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '0'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '08'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '10081'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '480x'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '1\n'],
+    ['unattended', 'on', 'SheepWolf\n'],
+    ['unattended', 'on', 'SheepWolf', '--minutes', '480'],
+    ['unattended', 'off', 'SheepWolf', '--for-min', '480'],
+    ['unattended', 'on', 'SheepWolf', '--for-min', '480', '--config', '/tmp/other.json'],
     ['editor'],
     ['editor', 'use'],
     ['editor', 'use', '../SheepWolf'],
