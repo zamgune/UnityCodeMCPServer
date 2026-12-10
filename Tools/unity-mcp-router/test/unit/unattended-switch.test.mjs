@@ -7,8 +7,11 @@ import { fileURLToPath } from 'node:url';
 import test, { after, before } from 'node:test';
 
 // The "Unity 무인 모드" app, compiled once and driven through its window-less
-// arguments against a stand-in for unity-mcp-router-admin.
+// arguments against a stand-in for unity-mcp-router-admin; its window's state
+// handling is driven by test/fixtures/unattended-switch-driver.swift.
 const SOURCE = fileURLToPath(new URL('../../scripts/unattended-switch.swift', import.meta.url));
+const DRIVER = fileURLToPath(new URL('../fixtures/unattended-switch-driver.swift', import.meta.url));
+const SWIFTC = ['swiftc', '-swift-version', '5', '-parse-as-library', '-Onone'];
 const hasCompiler = process.platform === 'darwin' && existsSync('/usr/bin/xcrun')
   && spawnSync('/usr/bin/xcrun', ['--find', 'swiftc']).status === 0;
 const skip = hasCompiler ? false : 'needs macOS with the Xcode command line tools';
@@ -19,9 +22,7 @@ before(() => {
   if (skip) return;
   buildDir = mkdtempSync(path.join(tmpdir(), 'unattended-switch-build-'));
   binary = path.join(buildDir, 'unattended-switch');
-  const built = spawnSync('/usr/bin/xcrun', [
-    'swiftc', '-swift-version', '5', '-parse-as-library', '-Onone', '-o', binary, SOURCE,
-  ], { encoding: 'utf8' });
+  const built = spawnSync('/usr/bin/xcrun', [...SWIFTC, '-o', binary, SOURCE], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
 });
 after(() => {
@@ -134,4 +135,88 @@ test('the app says so when the router cannot be read', { skip }, (t) => {
   const missing = down.run('--list', path.join(path.dirname(down.admin), 'no-such-admin'));
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /라우터 관리 명령을 실행하지 못했습니다/);
+});
+
+// A stand-in that keeps state, for the driver: Refused is refused, Lost takes
+// the switch but fails its answer, Brief and Short end by themselves, and a
+// file named `down` makes every command answer as if the broker were not running.
+const STATEFUL_ADMIN = String.raw`
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const args = process.argv.slice(2);
+const say = (answer, code = 0) => {
+  process.stdout.write(JSON.stringify(answer) + '\n');
+  process.exitCode = code;
+};
+appendFileSync(path.join(here, 'calls.log'), args.join(' ') + '\n');
+const stateFile = path.join(here, 'state.json');
+const stored = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {};
+const state = Object.fromEntries(Object.entries(stored)
+  .filter(([, entry]) => entry.until == null || Date.parse(entry.until) > Date.now()));
+const NAMES = ['Plain', 'Other', 'Refused', 'Lost', 'Brief', 'Short'];
+
+if (existsSync(path.join(here, 'down'))) {
+  say({ ok: false, offline: true, livePid: null, message: 'connect ENOENT' }, 20);
+} else if (args[0] === 'status') {
+  say({ ok: true, command: 'status', result: {
+    projects: NAMES.map((name) => ({ name, unattended: state[name] ?? { enabled: false } })),
+  } });
+} else {
+  const [, action, name] = args;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  if (name === 'Refused') {
+    say({ ok: false, command: 'unattended', result: { code: 'UNATTENDED_PROJECT_NOT_CONFIGURED' } }, 3);
+  } else {
+    if (action === 'on') {
+      const life = { Brief: 4000, Short: 12000 }[name]
+        ?? (args[3] === '--for-min' ? Number(args[4]) * 60000 : null);
+      state[name] = {
+        enabled: true,
+        since: new Date().toISOString(),
+        until: life == null ? null : new Date(Date.now() + life).toISOString(),
+      };
+    } else {
+      delete state[name];
+    }
+    writeFileSync(stateFile, JSON.stringify(state));
+    if (name === 'Lost') say({ ok: false, connected: true, message: 'the answer was lost' }, 21);
+    else say({ ok: true, command: 'unattended', action, result: { project: name, unattended: state[name] ?? { enabled: false } } });
+  }
+}
+`;
+
+test('the window keeps its state right when answers fail, queue up or expire', { skip, timeout: 180_000 }, (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'unattended-switch-board-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'admin.mjs'), STATEFUL_ADMIN);
+  writeFileSync(path.join(root, 'admin'),
+    `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/admin.mjs" "$@"\n`);
+  chmodSync(path.join(root, 'admin'), 0o700);
+
+  // The app's source without its entry point, so the driver can have its own.
+  const source = readFileSync(SOURCE, 'utf8');
+  const withoutEntry = source.replace('\n@main\nenum Entry {', '\nenum Entry {');
+  assert.notEqual(withoutEntry, source);
+  writeFileSync(path.join(root, 'app.swift'), withoutEntry);
+  const driver = path.join(root, 'driver');
+  const built = spawnSync('/usr/bin/xcrun', [...SWIFTC, '-o', driver, path.join(root, 'app.swift'), DRIVER],
+    { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+
+  const ran = spawnSync(driver, [root], { encoding: 'utf8', timeout: 150_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  const seen = JSON.parse(ran.stdout);
+  assert.deepEqual(seen.filter((entry) => !entry.ok), []);
+  assert.deepEqual(seen.map((entry) => entry.label), [
+    'a read asked for during a read follows it',
+    'a refusal survives a switch that was already queued',
+    'a new switch takes the refusal off',
+    'a lost answer is followed by a read of the real state',
+    'a read that fails leaves the rows as they were',
+    'a router that is down is not asked in a loop',
+    'the next expiry is still read after a failed one',
+  ]);
 });

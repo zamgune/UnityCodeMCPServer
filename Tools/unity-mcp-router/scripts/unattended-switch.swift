@@ -232,7 +232,9 @@ final class SwitchBoard: ObservableObject {
   // One admin command at a time, in the order they were asked for.
   private let commands = DispatchQueue(label: "unattended-switch.admin")
   private var loadedAt = Date.distantPast
+  private var readAgain = false
   private var expiry: Task<Void, Never>?
+  private var dayChange: NSObjectProtocol?
 
   // Projects the user put out of sight in this app. The router knows nothing
   // of it, and a hidden project's switch works like any other.
@@ -243,6 +245,12 @@ final class SwitchBoard: ObservableObject {
   init(admin: Admin) {
     self.admin = admin
     hidden = Set(settings.stringArray(forKey: hiddenKey) ?? [])
+    // "내일" is only right until midnight: draw the rows again when the day changes.
+    dayChange = NotificationCenter.default.addObserver(
+      forName: .NSCalendarDayChanged, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in self?.objectWillChange.send() }
+    }
   }
 
   func setHidden(_ name: String, _ hide: Bool) {
@@ -257,8 +265,13 @@ final class SwitchBoard: ObservableObject {
   }
 
   // `soon` is the app coming to the front: it does not ask again within moments.
+  // Any other read that is asked for while one is under way follows it.
   func refresh(soon: Bool = false) {
-    guard !loading, !soon || Date().timeIntervalSince(loadedAt) > 2 else { return }
+    if loading {
+      if !soon { readAgain = true }
+      return
+    }
+    guard !soon || Date().timeIntervalSince(loadedAt) > 2 else { return }
     loading = true
     let admin = self.admin
     Task {
@@ -274,6 +287,10 @@ final class SwitchBoard: ObservableObject {
         loadProblem = failureMessage(error)
       }
       watchExpiry(askAgainIfDue: loadProblem == nil)
+      if readAgain {
+        readAgain = false
+        refresh()
+      }
     }
   }
 
@@ -313,6 +330,9 @@ final class SwitchBoard: ObservableObject {
     let before = rows[index]
     rows[index].busy = true
     rows[index].enabled = on
+    // An earlier refusal stays on the screen until the user asks for something
+    // new; a switch that was already under way does not take it off.
+    switchProblem = nil
     let admin = self.admin
     Task {
       let result = await inBackground { Result { try admin.set(name, enabled: on, forMin: forMin) } }
@@ -320,12 +340,15 @@ final class SwitchBoard: ObservableObject {
       switch result {
       case .success(let state):
         rows[index] = Row(name: name, enabled: state.enabled, until: state.until)
-        switchProblem = nil
+        watchExpiry()
       case .failure(let error):
         rows[index] = Row(name: name, enabled: before.enabled, until: before.until)
         switchProblem = "\(name): \(failureMessage(error))"
+        // A lost answer does not prove the switch did not take: read what the
+        // router has now.
+        watchExpiry()
+        refresh()
       }
-      watchExpiry()
     }
   }
 
@@ -335,10 +358,10 @@ final class SwitchBoard: ObservableObject {
   // not after a read that failed: a router that is down is not asked in a loop.
   private func watchExpiry(askAgainIfDue: Bool = true) {
     expiry?.cancel()
-    guard let next = rows.compactMap({ $0.enabled ? $0.until : nil }).min(),
-          askAgainIfDue || next.timeIntervalSinceNow > 0
-    else { return }
-    let wait = max(next.timeIntervalSinceNow + 1, 2)
+    let now = Date()
+    let due = rows.compactMap { $0.enabled ? $0.until : nil }.filter { askAgainIfDue || $0 > now }
+    guard let next = due.min() else { return }
+    let wait = max(next.timeIntervalSince(now) + 1, 2)
     expiry = Task { [weak self] in
       try? await Task.sleep(for: .seconds(wait), clock: .continuous)
       if !Task.isCancelled { self?.refresh() }
