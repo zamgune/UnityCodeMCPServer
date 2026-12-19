@@ -38,6 +38,38 @@ namespace Zamgune.UnityPipelineCompat.Tests
             lifecycle_prepared = false;
         }
 
+#if ZAMGUNE_PIPELINE_1_OR_NEWER
+        [Test]
+        public void RegistryRetainsExactlyOneProtectedCommandOfEachKind()
+        {
+            var commands = CommandRegistry.DiscoverCommands().ToArray();
+            foreach (var name in new[] { "script recompile", "script recompile_status", "test run", "test status" })
+            {
+                var matches = commands.Where(command => command.FullName == name).ToArray();
+                Assert.That(matches, Has.Length.EqualTo(1), name);
+                Assert.That(matches[0].Method.DeclaringType.Assembly.GetName().Name,
+                    Is.EqualTo("Unity.Pipeline.Editor"), name);
+            }
+        }
+
+        [Test]
+        public void TypeCacheRetainsUnrelatedCommands()
+        {
+            var commands = CommandRegistry.DiscoverCommands().ToArray();
+            var package = typeof(ZamgunePlayCommands).Assembly;
+            foreach (var name in new[]
+            {
+                "zamgune_play_begin", "zamgune_play_step", "zamgune_play_end",
+                "zamgune_capture_game_view", "zamgune_build_environment_status",
+                "zamgune_handoff_status", "zamgune_editor_close"
+            })
+            {
+                var matches = commands.Where(command => command.Name == name).ToArray();
+                Assert.That(matches, Has.Length.EqualTo(1), name);
+                Assert.That(matches[0].Method.DeclaringType.Assembly, Is.EqualTo(package), name);
+            }
+        }
+#else
         [Test]
         public void OfficialCommandSignaturesRemainSupported()
         {
@@ -78,5 +110,6 @@ namespace Zamgune.UnityPipelineCompat.Tests
             Assert.That(source.Length, Is.GreaterThan(0));
             Assert.That(actual, Is.SupersetOf(source));
         }
+#endif
     }
 }

@@ -1,5 +1,20 @@
 # Zamgune Unity Pipeline Compatibility
 
+## Development host with Pipeline 1.2.0
+
+Unity 6000.7.1f1 uses CLI 1.0.1 and Input System 6.7.0 here. The embedded 0.4.2 candidate
+references Unity.Pipeline.Attributes. With Pipeline 1.x, both assemblies define
+`ZAMGUNE_PIPELINE_1_OR_NEWER`. This leaves startup, discovery, test and compile status to Unity.
+The 0.x reflection bridge, settings asset requirement and force-recompile canary apply only
+to the older integration. Keep older consumers on their validated snapshots.
+
+The managed MCP catalog exposes the seven package commands with the `global_` prefix.
+Use `test_run` / `test_status` and `script_recompile` / `script_recompile_status` for the
+official operations. Run the Editor suite and the explicit ten-cycle test separately. The
+latter checks command ownership and uniqueness after every transition.
+
+## Historical Pipeline 0.x integration
+
 Version `0.4.2` is an Editor-only companion to Unity's official CLI and `com.unity.pipeline`.
 It keeps the InputAction-name based timed-play workflow from legacy `play_unity_game` and captures
 the final composed Play Mode Game View without retaining the old custom MCP server. It also
@@ -11,7 +26,7 @@ replacing the official `run_tests` implementation or input schema. It also expos
 fail-closed handoff contract so a single licensed Editor seat can move between projects without
 process signals, automatic saves, or automatic discards.
 
-## Requirements
+## Requirements for the original 0.4 integration
 
 - Unity 6 (`6000.0` or newer)
 - Unity CLI `1.0.0-beta.3`
@@ -232,7 +247,7 @@ See [Documentation~/index.md](Documentation~/index.md) for lifecycle and failure
 
 ## Local Pipeline 0.6 compatibility
 
-The development project resolves Pipeline `0.6.0-exp.1` with Unity CLI `1.0.0-beta.8`.
+The previous development host used Pipeline `0.6.0-exp.1` with Unity CLI `1.0.0-beta.8`.
 `PipelineApiBridge` checks the upstream internal type and cache contracts and preserves the existing
 startup/settings gates and protected-command uniqueness rules. Unsupported reflection contracts stop
 the Pipeline bootstrap; they do not silently expose duplicate test or recompile commands.

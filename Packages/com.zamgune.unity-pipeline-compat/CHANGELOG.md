@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased - Unity 6.7 development host
+
+- Reference the split attribute assembly and use native Pipeline 1.x discovery and status commands.
+- Check four official commands and all seven extension commands on each fast Play transition.
+- Retain the earlier 0.x bridge behind a package version define. Keep the candidate unpublished.
+
 ## Unreleased - local Pipeline 0.6 compatibility
 
 - Adapt internal startup and command registry types through a checked reflection bridge.

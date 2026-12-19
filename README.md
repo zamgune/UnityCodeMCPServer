@@ -14,15 +14,14 @@ rollback only. They are not part of the normal automation path.
 
 | Component | Version | Role |
 | --- | --- | --- |
-| Unity Editor | `6000.6.0f1` | Current development and promotion host |
-| Unity CLI | `1.0.0-beta.8` | Official CLI and MCP child process |
-| `com.unity.pipeline` | `0.6.0-exp.1` | Official Editor command surface |
+| Unity Editor | `6000.7.1f1` | Current development and promotion host |
+| Unity CLI | `1.0.1` | Official CLI and MCP child process |
+| `com.unity.pipeline` | `1.2.0` | Official Editor command surface |
 | `com.zamgune.unity-pipeline-compat` | `0.4.2` candidate | Prior commands plus Unity 6.5 build-environment diagnostics and fail-closed single-seat Editor handoff |
-| Input System | `1.19.0` | Named InputAction injection |
+| Input System | `6.7.0` | Named InputAction injection |
 | `Tools/unity-mcp-router` | `2.0.0-dev` | LaunchAgent broker, adapters, leases, journal, install and rollback |
 
-Unity CLI is beta, Pipeline is experimental, and router v2 is still an unreleased development
-build. Pin exact versions and rerun the relevant gates before upgrading any of them. Compatibility
+Router v2 is still an unreleased development build. Pin exact versions and rerun the relevant gates before upgrading any of them. Compatibility
 `0.4.2` and the Editor handoff queue remain candidates until their dedicated live gates pass. The
 completed 2026-08-03 machine validation used the prior Unity `6000.3.17f1`, CLI beta.3, Pipeline
 `0.4.0-exp.1`, and compat `0.4.0` baseline; its proof boundary remains historical and is recorded in
@@ -70,17 +69,12 @@ Verify the exact CLI before opening a rollout gate:
 
 ```sh
 unity --version
-unity upgrade --check
 ```
 
-For the validated project baseline, install Pipeline explicitly:
-
-```sh
-unity auth login
-unity pipeline install \
-  --project-path "/absolute/path/to/UnityProject" \
-  --package-version 0.6.0-exp.1
-```
+The manifest and lock pin Pipeline 1.2.0. On an older host acquire the validation turn,
+check the exact Editor path and Console, and preview `package_add` with
+`name=com.unity.pipeline@1.2.0` and `dry-run=true`. Apply once, follow `package_status`
+and the router operation through completion, then verify the reloaded Editor and both pins.
 
 Do not commit a moving Git dependency for the compatibility package. This repository embeds the
 package at `Packages/com.zamgune.unity-pipeline-compat`; consuming projects use an audited embedded
@@ -136,21 +130,25 @@ Keep heartbeating and retry end after any reported active handoff becomes termin
 
 | Task | Command |
 | --- | --- |
-| Editor and Console state | `editor_status`, `get_console_logs` |
-| Discover and run tests | `list_tests`, `run_tests`, `test_status`, `cancel_tests` |
-| Compilation lifecycle | `recompile`, `recompile_status` |
-| Play control | `editor_play`, `editor_pause`, `editor_stop` |
+| Editor and Console state | `editor_status`, `console_get`, `console_status` |
+| Discover and run tests | `test_list`, `test_run`, `test_status`, `test_cancel` |
+| Compilation lifecycle | `script_recompile`, `script_recompile_status` |
+| Play control | `editor_playmode_start`, `editor_playmode_pause`, `editor_playmode_stop` |
 | Camera or Scene capture | `capture_game_view`, `capture_scene_view` |
-| Timed named input | `zamgune_play_begin`, `zamgune_play_step`, `zamgune_play_end` |
-| Final Game View including overlay UI | `zamgune_capture_game_view` |
+| Timed named input | `global_zamgune_play_begin`, `global_zamgune_play_step`, `global_zamgune_play_end` |
+| Final Game View including overlay UI | `global_zamgune_capture_game_view` |
 | Broker state | `unity_router_status`, `unity_router_doctor`, `unity_router_operation_status` |
 | Editor handoff | `unity_router_editor_use`, `unity_router_editor_use_status` |
 | Validation-turn ownership | `unity_router_workspace_begin`, `unity_router_workspace_heartbeat`, `unity_router_workspace_end` |
 
-Use typed commands before `eval`. Use normal file tools for source, JSON, YAML, and serialized
+Use typed commands before `script_eval`. Use normal file tools for source, JSON, YAML, and serialized
 project files; live evaluation is not a file-writing transport.
 
-Pipeline `0.4.0-exp.1` tests have a strict transport contract with CLI beta.3:
+On Pipeline 1.2.0 the official package owns server startup, test execution and script reload.
+Use explicit `mode=editor` or `mode=playmode` with `async-tests=true` and check the terminal
+result counts. After a reload, check command discovery and Console again.
+
+### Historical Pipeline 0.4 and CLI beta.3 contract
 
 - do not use synchronous `run_tests` or asynchronous `mode=all`;
 - dispatch once with `async_tests=true` and explicit `mode=editor` or `mode=playmode`;

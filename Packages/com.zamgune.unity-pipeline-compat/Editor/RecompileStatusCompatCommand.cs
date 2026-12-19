@@ -1,3 +1,5 @@
+// Pipeline 1.x owns discovery, startup and structured test/recompile status.
+#if !ZAMGUNE_PIPELINE_1_OR_NEWER
 using System;
 using System.IO;
 using System.Linq;
@@ -230,3 +232,4 @@ namespace Zamgune.UnityPipelineCompat
         }
     }
 }
+#endif

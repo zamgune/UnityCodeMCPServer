@@ -3,6 +3,7 @@
   "rootNamespace": "Zamgune.UnityPipelineCompat",
   "references": [
     "Unity.Pipeline",
+    "Unity.Pipeline.Attributes",
     "Unity.Pipeline.Editor",
     "Unity.InputSystem",
     "Unity.Nuget.Newtonsoft-Json"
@@ -16,6 +17,12 @@
   "precompiledReferences": [],
   "autoReferenced": true,
   "defineConstraints": [],
-  "versionDefines": [],
+  "versionDefines": [
+    {
+      "name": "com.unity.pipeline",
+      "expression": "1.0.0",
+      "define": "ZAMGUNE_PIPELINE_1_OR_NEWER"
+    }
+  ],
   "noEngineReferences": false
 }

@@ -63,14 +63,17 @@ machine-wide validation turn described in
 2. Call `editor_status` and require the exact project path, `status=ready`, `compiling=false`, and
    stopped Play Mode. An inactive project's safe read returns `PROJECT_EDITOR_INACTIVE`; it must not
    wake or switch the Editor in the background.
-3. Call `get_console_logs` for recent errors before tests or Editor mutation.
-4. Prefer typed Pipeline commands. Use `eval`/`eval_file` only when no typed command expresses the
+3. Call `console_get` and `console_status` for recent errors before tests or Editor mutation.
+4. Prefer typed Pipeline commands. Use `script_eval`/`script_run` only when no typed command expresses the
    operation.
 5. Use normal file tools for source, JSON, YAML, and serialized project files; do not write them
-   through `eval`.
+   through `script_eval`.
 6. After C# edits, wait for compilation/domain reload, reconnect if needed, re-check
    `editor_status`, and fix compiler errors before testing.
-7. With Pipeline `0.4.0-exp.1`, never use synchronous `run_tests` or async `mode=all`. Run the
+7. On Pipeline 1.2.0, use `test_run` with an explicit mode and `async-tests=true`. Use the
+   official `test_status` and `script_recompile_status` commands. The seven project commands
+   use the `global_` prefix in the 1.2 MCP catalog.
+   With Pipeline `0.4.0-exp.1`, never use synchronous `run_tests` or async `mode=all`. Run the
    narrowest filter with an explicit `mode=editor` or `mode=playmode` and `async_tests=true`, then
    poll `test_status` to a terminal state. Run the two modes separately when both are required.
    Inspect the structured total, failed, skipped, inconclusive, and per-test results instead of
@@ -123,7 +126,7 @@ not need Unity.
 - A release check must include JSON parsing, `git diff --check`, command discovery, compatibility
   Editor tests, a one-second timed Play step, composed PNG capture, cleanup, and zero Console
   errors.
-- Unity CLI is beta and Pipeline is experimental. Keep the validated CLI and Pipeline versions
+- Keep the validated CLI and Pipeline versions
   pinned; do not silently upgrade while proving an unrelated change.
 
 ## Safety boundaries
